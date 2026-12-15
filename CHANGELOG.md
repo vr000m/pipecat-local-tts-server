@@ -26,17 +26,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mlx-audio 0.6.11 cannot load; a gated-repo failure in `serve` now names the fix (`hf auth login`).
   `prefetch` prebuilds their compat view (emits no new event; a failure is a `warning`, and
   `serve` builds it instead), and stale `.compat-*.tmp-*` build dirs are swept.
+- `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
+  and `phonon-9v` (fixed nine voices); it still applies to the 31M `phonon` backend only.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 
 ### Changed
 
-- **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Suite unchanged (807 passed); live
+- **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Suite unchanged (807 passed for the bump alone, before the Phonon additions); live
   RTF/TTFB A/B on the same machine is unchanged for kokoro, pocket_tts, phonon and qwen3_tts
   (voxtral_tts and fish_tts re-measured against their documented baselines). `dia` is the one
   regression: ~1.4x slower RTF (2.6-2.8 -> 3.3-4.8) and a slower cold start (13 s -> 37 s);
   cause not yet diagnosed. The Phonon revision pin is kept (0.6.11 also loads the 31M at HEAD,
   but the chunk-frame ceiling was measured on the pinned sha).
+- Supervised `error{code: "ModelDownloadError"}` text now prefers a wrapper's message
+  that embeds the underlying hub error (the gated-repo `hf auth login` hint) over the bare hub
+  error. Codes and event fields are unchanged.
 - README quickstart now works with the installed package without checkout-only scripts.
   Added task-based documentation navigation, a backend comparison, and troubleshooting.
 - Clarified client/server endpoint configuration, response admission versus audio availability,

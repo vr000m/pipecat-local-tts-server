@@ -180,9 +180,9 @@ class DiaBackend:
         )
 
         # Re-verify the live ``generate()`` signature (R7/R8). Phase 0 pinned
-        # ``mlx-audio==0.6.11``; a future bump that drops ``temperature``/``top_p``
-        # or makes ``voice`` positionally required would silently break the
-        # contract. Warn (do not hard-fail) so an upstream signature reshape is
+        # ``mlx-audio==0.4.4``; the pin is now 0.6.11 and this signature is re-verified on
+        # each bump. A future bump that drops ``temperature``/``top_p`` or makes ``voice``
+        # positionally required would silently break the contract. Warn (do not hard-fail) so an upstream signature reshape is
         # actionable rather than fatal at serve time. Shared helper (fish_tts is
         # the second backend that needs this guard — see its own docstring).
         verify_generate_signature(self._loaded_model, _DIA_EXTRAS, "dia", logger=logger)

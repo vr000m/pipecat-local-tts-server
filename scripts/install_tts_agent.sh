@@ -34,7 +34,9 @@
 #                        the agent's plist EnvironmentVariables so it survives launchd.
 #   PIPECAT_TTS_PHONON_VOICES  comma-separated Phonon catalog slugs (e.g. zoey,juniper);
 #                        baked into the plist (phonon backend only; ignored with a
-#                        warning otherwise). List with: python -m tts_server voices
+#                        warning otherwise; also ignored for phonon-8m / phonon-15m, which
+#                        advertise `default` only, and phonon-9v, which has a fixed nine
+#                        voices). List with: python -m tts_server voices
 #   TTS_WS_PING_INTERVAL / TTS_WS_PING_TIMEOUT  websocket keepalive overrides (seconds);
 #                        baked into the plist EnvironmentVariables so they survive
 #                        launchd. Unset → the server's 120s pong-timeout default applies.

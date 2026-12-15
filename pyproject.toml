@@ -43,7 +43,9 @@ client = ["websockets>=13.0"]
 # scripts/verify_mlx_tts_api.py — re-run that script, the live smokes and
 # scripts/profiling/rtf_benchmark.py before moving the pin (0.4.4 -> 0.6.1 was
 # verified that way, 2026-10-21; 0.6.1 also moves mlx to 0.32.4; 0.6.1 -> 0.6.11
-# 2026-12-14: tests green, only dia slower -- see scripts/profiling/README.md).
+# 2026-12-14: tests green; RTF/TTFB A/B showed only dia slower among the backends
+# re-measured on both versions (voxtral_tts and fish_tts were measured on 0.6.11
+# only) -- see scripts/profiling/README.md).
 #
 # Importing Kokoro pulls misaki (G2P) -> num2words/spacy/en_core_web_sm AND
 # torch, so this extra is heavy by design; keep it out of lean base.

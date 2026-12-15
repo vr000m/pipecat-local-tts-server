@@ -231,10 +231,11 @@ parameters; [`gradium/phonon-e73abf82.50`](https://huggingface.co/gradium/phonon
 17.3M; [`gradium/phonon-hda192pw.15`](https://huggingface.co/gradium/phonon-hda192pw.15), 8.3M),
 pinned like the 31M and fp only. Things to know:
 
-- **Gated and non-commercial.** The 8m and 15m repos are gated (accept the terms on the model page,
+- **Gated and non-commercial.** All three repos are gated (accept the terms on the model page,
   then `hf auth login` or set `HF_TOKEN` for the account that accepted them; `serve` fails
-  with that hint otherwise, and `prefetch` shows Hugging Face's own gated-repo error) and the weights are CC-BY-NC-4.0. The server logs a
-  warning at start.
+  with that hint otherwise, and `prefetch` shows Hugging Face's own gated-repo error). The 8m and
+  15m weights are CC-BY-NC-4.0; the 9v repo declares no license, so check its terms before
+  commercial use. The server logs a warning at start for each.
 - **`default` voice only.** Each repo ships one `default-voice.safetensors`; the 31M voice
   catalog was built for a different speaker space and is not verified against these models, so
   `PIPECAT_TTS_PHONON_VOICES` is ignored for them. The checkpoints have no speaker encoder, so

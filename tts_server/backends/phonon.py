@@ -344,8 +344,8 @@ def _load_model_compat(path: str) -> Any:
         return _load_model(path)
 
 
-def _compat_dir_for(snapshot: str, sha: str | None) -> str:
-    """The rewritten-config view of ``snapshot``, keyed by pin sha + mlx-audio version +
+def _compat_dest(snapshot: str, sha: str | None) -> Path:
+    """Where the compat view of ``snapshot`` lives, keyed by pin sha + mlx-audio version +
     compat format so a pin bump, an mlx-audio upgrade or a change to the rewrite builds a
     fresh one. An unpinned snapshot (``sha`` None) is keyed by its resolved path instead,
     so two local snapshots never share a view (and so never each other's weights)."""
@@ -355,7 +355,12 @@ def _compat_dir_for(snapshot: str, sha: str | None) -> str:
         else "local-" + hashlib.sha256(os.path.realpath(snapshot).encode("utf-8")).hexdigest()[:16]
     )
     key = f"compat-{ident}-mlxaudio{_mlx_audio_version()}-f{phonon_compat.COMPAT_FORMAT}"
-    dest = _cache_root() / "pipecat-tts-server" / "phonon" / key
+    return _cache_root() / "pipecat-tts-server" / "phonon" / key
+
+
+def _compat_dir_for(snapshot: str, sha: str | None) -> str:
+    """Build (or reuse) the compat view of ``snapshot`` at ``_compat_dest``."""
+    dest = _compat_dest(snapshot, sha)
     # A build killed mid-way (kill -9, launchd restarting a slow first start) strands
     # ``.<key>.tmp-<pid>-<tid>``; age out those siblings as ``_ensure_quantized`` does.
     _sweep_stale_tmp(dest.parent)
@@ -600,7 +605,7 @@ class PhononBackend:
                 "any commercial use",
                 pin[0],
             )
-        if phonon_compat.compat_dir(local_path):
+        if phonon_compat.snapshot_needs_compat(local_path):
             compat_path = await loop.run_in_executor(
                 None, lambda: _compat_dir_for(local_path, pin[1] if pin else None)
             )
@@ -886,7 +891,7 @@ def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
         snapshot = prefetch.cached_snapshot(
             prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
         )
-        if not phonon_compat.compat_dir(snapshot):
+        if not phonon_compat.snapshot_needs_compat(snapshot):
             return
         _compat_dir_for(snapshot, sha)
     except Exception as exc:  # noqa: BLE001 - best effort; serve rebuilds it

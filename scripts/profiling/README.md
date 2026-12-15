@@ -614,7 +614,7 @@ single cold sample each, unexplained, watch it if launchd start-up time matters.
 ## mlx-audio 0.6.1 -> 0.6.11 A/B (2026-12-14)
 
 Same machine, same day, `rtf_benchmark.py` (`--warm 3`; dia `--warm 2 --prepend "[S1] "`), every run
-reported `isolation: clean run`. Median warm RTF / TTFB (s). Full suite: 807 passed on both.
+reported `isolation: clean run`. Median warm RTF / TTFB (s). Full suite: 807 passed on both versions for the bump alone, before the Phonon additions.
 
 | backend | 0.6.1 | 0.6.11 |
 |---|---|---|

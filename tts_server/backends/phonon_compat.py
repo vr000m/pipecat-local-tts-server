@@ -51,6 +51,9 @@ COMPAT_FORMAT = 1
 
 VOICE_CONDITIONER = "voice_name"
 VOICE_VECTORS_FILE = os.path.join("cond", "voice_conditioning.safetensors")
+# Size + mtime of the source weights a voice-table view was split from (see ``_view_is_current``).
+SOURCE_STAMP_FILE = ".source-weights.json"
+_DEFAULT_WEIGHTS_NAME = "model.safetensors"
 _VOICE_KEY_PREFIX = f"flow_lm.condition_provider.conditioners.{VOICE_CONDITIONER}."
 
 
@@ -119,7 +122,7 @@ def rewrite_config(config: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def compat_dir(snapshot: str) -> bool:
+def snapshot_needs_compat(snapshot: str) -> bool:
     """Whether the snapshot at ``snapshot`` has a config that needs the compat path."""
     try:
         with open(os.path.join(snapshot, "config.json"), encoding="utf-8") as fh:
@@ -128,26 +131,65 @@ def compat_dir(snapshot: str) -> bool:
         return False
 
 
-def _skipped_names(cfg: dict[str, Any]) -> set[str]:
+def weights_name(cfg: dict[str, Any], snapshot: str) -> str:
+    """The ``weights_name`` a voice-table config names, validated. It is used as a read
+    path under ``snapshot`` and a write path under the compat dir, and the config comes from
+    a downloaded repo, so only a plain ``*.safetensors`` basename is accepted. A snapshot
+    entry that differs from it only by case is refused too: on a case-insensitive filesystem
+    the write would go through that entry's symlink into the Hugging Face cache."""
+    name = cfg.get("weights_name")
+    if name is None:
+        return _DEFAULT_WEIGHTS_NAME
+    seps = {os.sep, os.altsep, "/", "\\"} - {None}
+    if (
+        not isinstance(name, str)
+        or not name.endswith(".safetensors")
+        or name.startswith(".")
+        or name == "default-voice.safetensors"
+        or "\0" in name
+        or any(sep in name for sep in seps)
+    ):
+        raise ValueError(f"unsupported weights_name in config.json: {name!r}")
+    folded = name.casefold()
+    for entry in os.listdir(snapshot):
+        if entry != name and entry.casefold() == folded:
+            raise ValueError(f"weights_name {name!r} is ambiguous with snapshot entry {entry!r}")
+    return name
+
+
+def _skipped_names(cfg: dict[str, Any], snapshot: str) -> set[str]:
     """Snapshot entries the compat dir does NOT symlink (it writes its own)."""
     if voice_ids(cfg) is None:
         return {"config.json"}
-    weights_name = str(cfg.get("weights_name") or "model.safetensors")
-    return {"config.json", weights_name, "default-voice.safetensors"}
+    return {"config.json", weights_name(cfg, snapshot), "default-voice.safetensors"}
+
+
+def _source_stamp(weights_path: str) -> dict[str, int]:
+    st = os.stat(weights_path)  # follows the HF snapshot symlink to the blob
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
 def _view_is_current(final: Path, snapshot: str) -> bool:
     """Whether the cached ``final`` is still a view of THIS ``snapshot``: every symlinked
-    entry points at the snapshot's current file. A dir built for another snapshot (an
-    unpinned local path) or left dangling by a moved/cleared Hugging Face cache is stale."""
+    entry points at the snapshot's current file, and (voice-table models) the weights it
+    was split from are unchanged. A dir built for another snapshot (an unpinned local path),
+    left dangling by a moved/cleared Hugging Face cache, or split from since-replaced
+    weights is stale."""
     try:
         with open(os.path.join(snapshot, "config.json"), encoding="utf-8") as fh:
-            skip = _skipped_names(json.load(fh))
+            cfg = json.load(fh)
+        skip = _skipped_names(cfg, snapshot)
         for entry in os.scandir(snapshot):
             if entry.name in skip:
                 continue
             link = final / entry.name
             if not link.is_symlink() or os.path.realpath(link) != os.path.realpath(entry.path):
+                return False
+        if voice_ids(cfg) is not None:
+            # The split weights are copies, so a symlink check cannot see them go stale.
+            with open(final / SOURCE_STAMP_FILE, encoding="utf-8") as fh:
+                built_from = json.load(fh)
+            if built_from != _source_stamp(os.path.join(snapshot, weights_name(cfg, snapshot))):
                 return False
         return (final / "config.json").is_file()
     except (OSError, ValueError):
@@ -172,25 +214,25 @@ def build_compat_dir(snapshot: str, dest: str) -> str:
         with open(os.path.join(snapshot, "config.json"), encoding="utf-8") as fh:
             cfg = json.load(fh)
         voices = voice_ids(cfg)
-        weights_name = str(cfg.get("weights_name") or "model.safetensors")
-        skip = _skipped_names(cfg)
+        skip = _skipped_names(cfg, snapshot)
         for entry in os.scandir(snapshot):
             if entry.name not in skip:
                 os.symlink(os.path.realpath(entry.path), tmp / entry.name)
         if voices:
-            _split_voice_weights(
-                os.path.join(snapshot, weights_name),
-                tmp,
-                weights_name,
-                len(voices),
-                int(cfg["mimi"]["dimension"]),
-            )
+            name = weights_name(cfg, snapshot)
+            src = os.path.join(snapshot, name)
+            stamp = _source_stamp(src)  # taken before the read, so a later change is seen
+            _split_voice_weights(src, tmp, name, len(voices), int(cfg["mimi"]["dimension"]))
+            with open(tmp / SOURCE_STAMP_FILE, "w", encoding="utf-8") as fh:
+                json.dump(stamp, fh)
         with open(tmp / "config.json", "w", encoding="utf-8") as fh:
             json.dump(rewrite_config(cfg), fh)
         try:
             tmp.rename(final)
         except OSError:
-            if not final.is_dir():  # lost no race: a real failure
+            # Only a concurrent builder's finished view counts as a lost race; a ``final``
+            # that survived the ``rmtree`` above (partly removed) must not be handed back.
+            if not (final.is_dir() and _view_is_current(final, snapshot)):
                 raise
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
