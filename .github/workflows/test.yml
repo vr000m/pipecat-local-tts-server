@@ -87,7 +87,7 @@ jobs:
   # break the lean job's mlx-free / numpy-free import-safety invariants. Isolated
   # in its own job they run cleanly. This guards the documented bot adapter (the
   # private-attr rate override in LocalTTSService) against a pipecat version skew —
-  # the reason the extra pins pipecat-ai==1.4.0. Pure-Python pipecat runs on Linux;
+  # the reason the extra pins pipecat-ai==1.18.0. Pure-Python pipecat runs on Linux;
   # no mlx / Apple Silicon needed.
   test-examples:
     runs-on: ubuntu-latest

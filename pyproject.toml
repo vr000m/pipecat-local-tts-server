@@ -168,14 +168,14 @@ phonon = ["websockets>=13.0", "mlx-audio==0.6.12", "requests", "huggingface_hub>
 # dependency of the server or the lean client; a consumer that already has
 # Pipecat installed does not need this extra.
 #
-# pipecat-ai is pinned to ==1.4.0 (same policy as mlx-audio): the adapter must
+# pipecat-ai is pinned to ==1.18.0 (same policy as mlx-audio): the adapter must
 # override TTSService's READ-ONLY ``sample_rate`` property by writing its private
 # ``_sample_rate`` backing field (no public post-handshake setter exists), so a
-# version skew can silently mis-negotiate the audio rate. 1.4.0 is the version
+# version skew can silently mis-negotiate the audio rate. 1.18.0 is the version
 # verified by tests/test_pipecat_adapter.py and exercised by the test-examples CI
 # job. LocalTTSService._update_sample_rate also guards the write at runtime
 # (raises if the field is gone). Re-run the adapter tests before widening this pin.
-examples = ["websockets>=13.0", "pipecat-ai==1.4.0"]
+examples = ["websockets>=13.0", "pipecat-ai==1.18.0"]
 
 [dependency-groups]
 dev = [
