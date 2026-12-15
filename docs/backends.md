@@ -258,27 +258,35 @@ pinned like the 31M and fp only. Things to know:
   where `<sha12>` is the first 12 characters of the pinned sha, `<pathhash8>` hashes the
   resolved snapshot path (two Hugging Face caches holding the same sha never share, and
   rebuild, one view) and `<identity8>` hashes what the view is built from: the `config.json`
-  bytes, the snapshot's entries and where they resolve, and for `phonon-9v` the source-weights
-  stamp and voice ids. An unpinned local snapshot is `compat-local-<pathhash16>-...`; a
+  bytes, the snapshot's entries, where they resolve and the size and mtime of each file (a
+  local `default-voice.safetensors` replaced in place therefore gets a new view; Hugging Face
+  blobs are immutable), and for `phonon-9v` the source-weights stamp and voice ids. An unpinned local snapshot is `compat-local-<pathhash16>-...`; a
   leading `~` in `--model` is expanded first, as mlx-audio does). Because the name follows the
   snapshot, an edited snapshot gets a NEW directory and a view a running server may be reading
   (it re-reads `default-voice.safetensors` per utterance) is never removed in place; a
   not-current view found at the very path being published is renamed to a hidden
-  `.compat-*.old-*` name. Superseded views and those renamed-aside ones of the same key are
-  removed once both they and the current view were last modified over 24 hours ago (restart a
-  server that has run on a superseded view for longer than that). A cached view is reused only
+  `.compat-*.old-*` name. Superseded views and those renamed-aside ones are NEVER deleted
+  automatically: no age or mtime can tell whether a running server still reads one (pocket_tts
+  re-reads `default-voice.safetensors` from the view on every utterance and falls back to its
+  `alba` voice if it is gone). They only accumulate when an unpinned local snapshot is edited
+  or mlx-audio / the compat format changes (a `phonon-9v` view is about 25 MB); delete the
+  `compat-*` and `.compat-*.old-*` directories under the phonon cache dir by hand
+  (`rm -rf`), only while no `phonon-8m` / `phonon-15m` / `phonon-9v` server is running (the
+  next start rebuilds what it needs). A cached view is reused only
   while it is exactly the view of the snapshot as it is now: its directory listing equals the
   snapshot's entries plus the files the build writes (no leftover link for an entry the
   snapshot dropped, nothing missing), every link points at the snapshot's current file, its
   `config.json` is the rewrite of the current source config, and, for `phonon-9v`, the
   generated safetensors are complete (every tensor holds exactly the bytes of its declared
   shape and dtype, so a cut-off, empty or hollow file is stale; the vector file is float32
-  `[voices, d_model]`) and the `.source-weights.json` stamp (size, mtime, ctime and inode of the
+  `[voices, d_model]` and the placeholder voice is exactly float32 `[1, 512, 0]`) and the `.source-weights.json` stamp (size, mtime, ctime and inode of the
   source weights, plus the ordered voice ids) matches; otherwise it is rebuilt. The build
   patches two mlx-audio spots only while the model loads. It writes all of its own files
   into a fresh temp dir before linking any snapshot entry, re-checks the finished temp view
   against the snapshot right before publishing (a snapshot that changed mid-build is rebuilt
-  once, never published), then renames it into place under ONE lock file per cache dir
+  once, never published), re-checks that the snapshot still has the identity the view was
+  named after (if not, nothing is published and the name is recomputed, at most three
+  attempts), then renames it into place under ONE lock file per cache dir
   (`.compat.lock`, kept), so it never writes through a snapshot symlink or into the Hugging
   Face blobs. A hostile or ambiguous snapshot fails the build (`ValueError`, so `serve` fails
   loudly): a `weights_name` that is not a plain `*.safetensors` basename or collides with a
@@ -292,7 +300,9 @@ pinned like the 31M and fp only. Things to know:
   stamp, never from the live snapshot config, so editing the snapshot after the build cannot
   pair a name with another voice's vector. A cache root whose path contains `@` or a glob
   character (`[`, `]`, `*`, `?`; `XDG_CACHE_HOME=/Volumes/x@y/cache`) fails `serve` at start with a
-  message naming `XDG_CACHE_HOME` (`prefetch` reports the same as a `warning` event): mlx-audio
+  message naming `XDG_CACHE_HOME` (`prefetch` reports the same as a `warning` event), and so
+  does the quantized-model dir under it and an unpinned local `--model` path (the message
+  names the path); a voice file under such a path is skipped with a warning: mlx-audio
   0.6.11 decides whether the view's `default-voice.safetensors` is a `.safetensors` file by
   looking before the first `@`, so every utterance would otherwise fail while warmup only logs,
   and it finds the weights with `glob` on the unescaped path, so `serve` would report missing

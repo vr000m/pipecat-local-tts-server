@@ -31,7 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The view lives in `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` under a name that follows
     the snapshot (`compat-<sha12>-<pathhash8>-...-<identity8>`), so a Hugging Face cache or
     local snapshot that changed gets a new directory and a running server keeps the old one.
-    Superseded views are removed once they and the current view are over a day old.
+    Superseded views and the hidden `.compat-*.old-*` dirs a same-path rebuild leaves are never
+    deleted automatically (no age tells whether a running server still reads one): they only
+    pile up when an unpinned local snapshot is edited or mlx-audio / the compat format changes
+    (a `phonon-9v` view is about 25 MB). Remove the `compat-*` and `.compat-*.old-*` dirs under
+    the phonon cache dir by hand, only while no `phonon-8m` / `15m` / `9v` server is running.
+    The name also follows the size and mtime of each linked file, so replacing a local
+    `default-voice.safetensors` in place gets a new view, and the build refuses to publish a
+    view whose snapshot changed after it was named (the name is recomputed and the view
+    rebuilt, up to three times).
   - A cached view is reused only while it is exactly the view of its snapshot as it is now
     (entry set, links, rewritten config; for `phonon-9v` also complete generated safetensors
     whose tensors hold exactly their declared bytes, and a stamp of the source weights and
@@ -43,12 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     top-level `*.safetensors` next to the 9v weights, is refused. A `voices/` or `embeddings/`
     directory in a 9v snapshot is not linked into the view (it would override the generated
     default voice).
-  - A cache path containing `@`, `[`, `]`, `*` or `?` fails `serve` at start, and warns in
-    `prefetch`, with a message naming `XDG_CACHE_HOME` (mlx-audio mishandles these paths).
+  - A compat view, quantized-model or unpinned local model path containing `@`, `[`, `]`, `*`
+    or `?` fails `serve` at start (a cache path warns in `prefetch`), with a message naming
+    `XDG_CACHE_HOME` or the model path (mlx-audio mishandles these paths); a voice file under
+    such a path is skipped with a warning. A reused `phonon-9v` view must also hold the exact
+    float32 `[1, 512, 0]` placeholder voice.
   - The stale temp-dir sweep keeps a `.compat-*.tmp-*` or quantize build dir whose process is
     still alive.
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
-  and `phonon-9v` (fixed nine voices); it still applies to the 31M `phonon` backend only.
+  and `phonon-9v` (fixed nine voices); it still applies to the `phonon` backend and its
+  `phonon-q8` / `phonon-q4` aliases.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 

@@ -48,7 +48,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import shutil
 import threading
 import time
@@ -281,10 +280,9 @@ def _quantize(snapshot_path: str, dest: str, bits: int) -> None:
 # up (~60 dirs, not ~360).
 _STALE_TMP_RE = phonon_compat.TMP_NAME_RE  # the pattern of ``phonon_compat.tmp_sibling``
 _STALE_TMP_AGE_S = 600.0
-# A superseded compat view is reclaimed only once it AND the current view are this old (see
-# ``_sweep_superseded``).
-_SUPERSEDED_AGE_S = 24 * 3600.0
-_COMPAT_VIEW_RE = re.compile(r"compat-.+-[0-9a-f]{8}")
+# Published compat views and their ``.old-*`` asides are never swept: no age can tell whether a
+# running server still reads one (``phonon_compat`` threat model). Only a dead builder's own temp
+# dir is (``_sweep_stale_tmp``).
 
 
 def _newest_mtime(path: str) -> float:
@@ -336,50 +334,13 @@ def _sweep_stale_tmp(parent: Path, max_age_s: float = _STALE_TMP_AGE_S) -> None:
             continue
 
 
-def _sweep_superseded(parent: Path, current: Path, max_age_s: float = _SUPERSEDED_AGE_S) -> None:
-    """Best-effort reclaim of the compat views a changed snapshot left behind (a view is never
-    removed in place, see ``phonon_compat``). Only real directories directly under ``parent``
-    that are another generation of ``current``'s key (``compat-<key>-<digest8>``, the same
-    ``<key>``) or a hidden ``.compat-<key>-<digest8>.old-*`` aside of it go, never ``current``
-    itself, and only when BOTH the dir and ``current`` were last modified more than
-    ``max_age_s`` ago (a server started before the snapshot changed may still read the old one;
-    ``current`` being a day old is the signal that it has been replaced for a day). Views of
-    other keys (other models, mlx-audio versions, snapshot paths) are never touched."""
-    key = current.name.rpartition("-")[0]
-    try:
-        if time.time() - _newest_mtime(str(current)) <= max_age_s:
-            return
-        entries = list(os.scandir(parent))
-    except OSError:
-        return
-    now = time.time()
-    for entry in entries:
-        try:
-            name = entry.name
-            if name == current.name or entry.is_symlink():
-                continue
-            same_key = (
-                _COMPAT_VIEW_RE.fullmatch(name) is not None and name.rpartition("-")[0] == key
-            )
-            aside = phonon_compat.ASIDE_NAME_RE.fullmatch(name) is not None and name.startswith(
-                f".{key}-"
-            )
-            if not (same_key or aside) or not entry.is_dir(follow_symlinks=False):
-                continue
-            if now - _newest_mtime(entry.path) <= max_age_s:
-                continue
-            logger.info("phonon: removing superseded compat view %s", entry.path)
-            shutil.rmtree(entry.path, ignore_errors=True)
-        except OSError:
-            continue
-
-
 def _ensure_quantized(snapshot_path: str, sha: str, bits: int) -> str:
     """Return a complete quantized dir, building it if absent. Crash-safe: convert
     into a sibling temp dir, then atomically rename; a dir that already exists (a
     prior run or a concurrent start) is reused without converting. Any failure
     removes the temp dir, leaves no final dir and propagates (no fp fallback)."""
     final = _quantized_dir(sha, bits)
+    _require_loader_path(str(final), "the quantized model path", _FIX_XDG)
     _sweep_stale_tmp(final.parent)
     if final.is_dir():
         return str(final)
@@ -419,7 +380,7 @@ def _local_model_path(model_id: str) -> str:
     return os.path.expanduser(model_id)
 
 
-def _compat_dest(snapshot: str, sha: str | None) -> Path:
+def _compat_dest(snapshot: str, sha: str | None, identity: str | None = None) -> Path:
     """Where the compat view of ``snapshot`` lives, keyed by the resolved snapshot path +
     mlx-audio version + compat format + the snapshot's own identity, so a pin bump, an
     mlx-audio upgrade, a change to the rewrite OR an edit to the snapshot yields a fresh
@@ -429,11 +390,12 @@ def _compat_dest(snapshot: str, sha: str | None) -> Path:
     ``HF_HUB_CACHE``) holding the same pinned sha must not share, and alternately rebuild, one
     view. A pinned key reads ``compat-<sha12>-<pathhash8>-mlxaudio<ver>-f<fmt>-<identity8>``
     (``phonon_compat.snapshot_identity``); an unpinned snapshot (``sha`` None) is
-    ``compat-local-<pathhash16>-...``."""
+    ``compat-local-<pathhash16>-...``. ``identity`` is the snapshot's ``snapshot_identity``
+    (computed here when omitted); ``_compat_dir_for`` passes the one it hands to the build."""
     path_hash = hashlib.sha256(os.path.realpath(snapshot).encode("utf-8")).hexdigest()
     ident = f"{sha[:12]}-{path_hash[:8]}" if sha else f"local-{path_hash[:16]}"
     key = f"compat-{ident}-mlxaudio{_mlx_audio_version()}-f{phonon_compat.COMPAT_FORMAT}"
-    key = f"{key}-{phonon_compat.snapshot_identity(snapshot)}"
+    key = f"{key}-{identity or phonon_compat.snapshot_identity(snapshot)}"
     return _cache_root() / "pipecat-tts-server" / "phonon" / key
 
 
@@ -441,15 +403,22 @@ def _compat_dest(snapshot: str, sha: str | None) -> Path:
 # mlx_audio/utils.py) would read as a pattern instead of as part of the directory name.
 _GLOB_CHARS = "[]*?"
 
+# The "fix" half of the refusal message, by where the path comes from.
+_FIX_XDG = "point XDG_CACHE_HOME (or HOME) at"
+_FIX_HF = "point HF_HUB_CACHE (or HF_HOME) at"
+_FIX_LOCAL = "move the model to"
 
-def _view_path_problem(path: str) -> str | None:
-    """Why mlx-audio cannot load a model from ``path``, or ``None`` if it can. Two ways: an
-    ``@`` (pocket_tts decides whether a voice path is a ``.safetensors`` file with
-    ``str(path).split("@")[0].endswith(".safetensors")`` and reads the view's
-    ``default-voice.safetensors`` that way, so with '@' anywhere in the view's path it decodes
-    the file as audio and EVERY utterance fails; warmup only logs), and a glob character,
-    which breaks the unescaped ``glob`` over the weights (``serve`` reports missing weights
-    although ``prefetch`` built the view)."""
+
+def _loader_path_problem(path: str) -> str | None:
+    """Why mlx-audio cannot load a model, or a voice file, from ``path``, or ``None`` if it
+    can. Two ways: an ``@`` (pocket_tts decides whether a voice path is a ``.safetensors`` file
+    with ``str(path).split("@")[0].endswith(".safetensors")`` and reads the model dir's
+    ``default-voice.safetensors`` that way, so with '@' anywhere in the path it decodes the
+    file as audio and EVERY utterance fails; warmup only logs), and a glob character, which
+    breaks the unescaped ``glob`` over the weights (``serve`` reports missing weights although
+    ``prefetch`` built the view). The ONE check for every path that reaches the loader or voice
+    resolution: the compat view, the quantized dir, the model snapshot loaded directly and
+    the voice files."""
     if "@" in path:
         return "contains '@', which mlx-audio's default-voice loader cannot handle"
     bad = sorted({c for c in path if c in _GLOB_CHARS})
@@ -461,22 +430,40 @@ def _view_path_problem(path: str) -> str | None:
     return None
 
 
-def _compat_dir_for(snapshot: str, sha: str | None) -> str:
-    """Build (or reuse) the compat view of ``snapshot`` at ``_compat_dest``."""
-    dest = _compat_dest(snapshot, sha)
-    problem = _view_path_problem(str(dest))
+def _require_loader_path(path: str, what: str, fix: str) -> None:
+    """``RuntimeError`` naming ``what`` (and the ``_FIX_*`` remedy) if mlx-audio cannot use
+    ``path``: refuse at start (and in prefetch, as its ``warning`` event), not at the first
+    request."""
+    problem = _loader_path_problem(path)
     if problem is not None:
-        # Refuse at start (and in prefetch, as its ``warning`` event), not at the first request.
         raise RuntimeError(
-            f"phonon: the compat view path {str(dest)!r} {problem}; point XDG_CACHE_HOME "
-            "(or HOME) at a path without '@' or any of [ ] * ?"
+            f"phonon: {what} {path!r} {problem}; {fix} a path without '@' or any of [ ] * ?"
         )
-    # A build killed mid-way (kill -9, launchd restarting a slow first start) strands
-    # ``.<key>.tmp-<pid>-<tid>``; age out those siblings as ``_ensure_quantized`` does.
-    _sweep_stale_tmp(dest.parent)
-    built = phonon_compat.build_compat_dir(snapshot, str(dest))
-    _sweep_superseded(dest.parent, dest)
-    return built
+
+
+_COMPAT_BUILD_ATTEMPTS = 3
+
+
+def _compat_dir_for(snapshot: str, sha: str | None) -> str:
+    """Build (or reuse) the compat view of ``snapshot`` at ``_compat_dest``. The name is derived
+    from the snapshot's identity, and the build refuses to publish if the snapshot no longer has
+    it (``SnapshotChanged``); the name is then recomputed, at most ``_COMPAT_BUILD_ATTEMPTS``
+    times."""
+    for _attempt in range(_COMPAT_BUILD_ATTEMPTS):
+        identity = phonon_compat.snapshot_identity(snapshot)
+        dest = _compat_dest(snapshot, sha, identity)
+        _require_loader_path(str(dest), "the compat view path", _FIX_XDG)
+        # A build killed mid-way (kill -9, launchd restarting a slow first start) strands
+        # ``.<key>.tmp-<pid>-<tid>``; age out those siblings as ``_ensure_quantized`` does.
+        _sweep_stale_tmp(dest.parent)
+        try:
+            return phonon_compat.build_compat_dir(snapshot, str(dest), identity)
+        except phonon_compat.SnapshotChanged:
+            continue
+    raise RuntimeError(
+        f"phonon: {snapshot} changed {_COMPAT_BUILD_ATTEMPTS} times while its compat view was "
+        "being built; not publishing a view of a snapshot that keeps changing"
+    )
 
 
 def _download_voice(
@@ -728,6 +715,8 @@ class PhononBackend:
             )
             await loop.run_in_executor(None, lambda: self._init_voice_table(compat_path))
         else:
+            if pin is None:  # a user-supplied path loaded as given (a pinned one is a cache dir)
+                _require_loader_path(local_path, "the model path", _FIX_LOCAL)
             self._loaded_model = await loop.run_in_executor(None, lambda: _load_model(local_path))
         rate = getattr(self._loaded_model, "sample_rate", None)
         if not rate:
@@ -772,7 +761,7 @@ class PhononBackend:
 
     def _resolve_voices(self) -> dict[str, str | None]:
         """``default`` first, then each enabled catalog voice that resolved to an
-        existing absolute local ``.safetensors`` file with no '@' in its path.
+        existing absolute local ``.safetensors`` file whose path mlx-audio can use.
         Unknown / unfetchable / unusable names are skipped with a warning (never
         fatal, never substituted)."""
         paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
@@ -815,16 +804,17 @@ class PhononBackend:
                     path,
                 )
                 continue
-            if "@" in path:
-                # mlx-audio's pocket_tts takes everything after '@' in a voice path as a
-                # revision suffix when deciding whether it is a ``.safetensors`` file, so a
-                # path with '@' (e.g. an HF cache under such a directory) is decoded as audio
-                # and fails at synthesis time. Fail here, at start, instead.
+            problem = _loader_path_problem(path)
+            if problem is not None:
+                # Same path quirks as the model's (pocket_tts splits a voice path at '@'): fail
+                # here, at start, instead of at synthesis time.
                 logger.warning(
-                    "phonon: voice %r resolved to %r which contains '@' and cannot be loaded "
-                    "by mlx-audio; skipped (move the HF cache to a path without '@')",
+                    "phonon: voice %r resolved to %r which %s; skipped (%s a path without "
+                    "'@' or any of [ ] * ?)",
                     slug,
                     path,
+                    problem,
+                    _FIX_HF,
                 )
                 continue
             if phonon_voices.voice_language(slug) != "en":

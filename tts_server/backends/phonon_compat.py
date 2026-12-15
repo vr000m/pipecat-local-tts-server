@@ -1,11 +1,13 @@
 """Loader compatibility for the small Gradium Phonon checkpoints (``phonon-8m`` /
 ``phonon-15m`` / ``phonon-9v``) on mlx-audio's ``pocket_tts`` model.
 
-These repos ship a newer config than the 31M model: ``mimi.decoder_dimension`` (the
-Mimi decoder runs at 128 dimensions, with no output projection) and a ``speaker_mimi``
-section for a speaker encoder whose weights are NOT in the checkpoint. mlx-audio
-(verified on 0.6.11) mis-sizes three things for such a config; this module fixes them
-without touching mlx-audio on disk:
+``phonon-8m`` / ``phonon-15m`` ship a newer config than the 31M model: ``mimi.decoder_dimension``
+(the Mimi decoder runs at 128 dimensions, with no output projection) and a ``speaker_mimi``
+section for a speaker encoder whose weights are NOT in the checkpoint. ``phonon-9v`` has
+neither (its Mimi section is the flat 31M form; verified against the pinned config, 2026-12):
+only the ``voice_name`` conditioner below. mlx-audio (verified on 0.6.11) mis-sizes three
+things for the ``decoder_dimension`` config; this module fixes them without touching
+mlx-audio on disk:
 
 1. ``rewrite_config`` converts ``mimi`` to mlx-audio's nested form (SEANet decoder
    dimension = ``decoder_dimension``; decoder transformer in 512 -> out 128; encoder off).
@@ -30,10 +32,15 @@ THREAT MODEL. (a) The pinned Hugging Face aliases are immutable snapshots. (b) A
 local ``--model <dir>`` is supported, but treated as possibly hostile or edited while a server
 runs. (c) The builder guarantees: it never writes through a snapshot symlink (everything it
 writes goes in first, into an empty temp dir); it never publishes a view that is not current
-for the snapshot (``_view_is_current``, re-checked under the lock); it never deletes a
-published view in place (a changed snapshot yields a differently named view, and a stale view
-at the very same path is moved aside, not removed; ``phonon._sweep_superseded`` reclaims old
-ones by age). (d) It does NOT defend: a hostile directory is still loaded by mlx-audio's own
+for the snapshot (``_view_is_current``, re-checked under the lock), nor one whose name
+(``snapshot_identity``) no longer matches the snapshot (``SnapshotChanged``: the caller
+recomputes the name and rebuilds); it never deletes a published view in place (a changed
+snapshot yields a differently named view, and a stale view at the very same path is moved
+aside, not removed). Nothing ever deletes a published view or an aside automatically: no
+age or mtime can tell whether a running server still reads one (pocket_tts re-reads
+``default-voice.safetensors`` from the view on every utterance), so superseded views
+accumulate until an operator removes them by hand. Only the builder's own abandoned temp dirs
+are swept (``phonon._sweep_stale_tmp``). (d) It does NOT defend: a hostile directory is still loaded by mlx-audio's own
 loader, and a same-user process that edits the cache can break any view.
 
 Lean: stdlib only at module load; mlx / mlx_audio are imported inside the patch context.
@@ -48,6 +55,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import threading
 import time
@@ -58,9 +66,9 @@ from typing import Any
 
 # The names ``phonon.py`` uses; everything else is internal (tests reach in by attribute).
 __all__ = [
-    "ASIDE_NAME_RE",
     "COMPAT_FORMAT",
     "TMP_NAME_RE",
+    "SnapshotChanged",
     "build_compat_dir",
     "load_voice_vectors",
     "loader_patches",
@@ -289,10 +297,24 @@ def view_voice_ids(compat_path: str) -> list[str] | None:
     return ids
 
 
+def _content_stat(path: str) -> list[int] | None:
+    """``[size, mtime_ns]`` of the regular file ``path`` resolves to (links followed), else
+    ``None`` (a directory, or a dangling link). ctime / atime / inode are left out on purpose:
+    they change without the content changing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns] if stat.S_ISREG(st.st_mode) else None
+
+
 def snapshot_identity(snapshot: str) -> str:
     """Eight hex digits naming everything a view of ``snapshot`` is built from: the digest of
-    its ``config.json`` bytes, its top-level entries and where each resolves to, and (voice-table
-    models) the source-weights stamp and voice ids. The view's directory name carries them
+    its ``config.json`` bytes, its top-level entries, where each resolves to and the size and
+    mtime of each regular file (so replacing a linked file such as ``default-voice.safetensors``
+    in place, which the view reads on every utterance, is a different identity; Hugging Face
+    blobs are immutable, so a pinned snapshot never changes it), and (voice-table models) the
+    source-weights stamp and voice ids. The view's directory name carries them
     (``phonon._compat_dest``), so a changed snapshot publishes a DIFFERENT directory and the
     one a server may still be reading is left alone. Raises like the build would (a missing or
     unparsable config, a missing weights file, a bad ``weights_name``)."""
@@ -300,12 +322,13 @@ def snapshot_identity(snapshot: str) -> str:
         raw = fh.read()
     cfg = json.loads(raw)
     voices = voice_ids(cfg)
+    entries = []
+    for name in sorted(os.listdir(snapshot)):
+        path = os.path.join(snapshot, name)
+        entries.append([name, os.path.realpath(path), _content_stat(path)])
     identity = {
         "config": hashlib.sha256(raw).hexdigest(),
-        "entries": [
-            [name, os.path.realpath(os.path.join(snapshot, name))]
-            for name in sorted(os.listdir(snapshot))
-        ],
+        "entries": entries,
         "stamp": _source_stamp(os.path.join(snapshot, weights_name(cfg)), voices)
         if voices
         else None,
@@ -371,16 +394,22 @@ def _safetensors_header(path: Path) -> dict[str, Any]:
     return header
 
 
-def _check_generated_outputs(final: Path, n_voices: int, d_model: int) -> None:
+def _check_generated_outputs(final: Path, n_voices: int, d_model: int, speaker_dim: int) -> None:
     """Raise unless the voice-table build's outputs in ``final`` are loadable-shaped: the
-    placeholder voice has its latent, and the vectors file is float32 ``[n_voices, d_model]``
-    (one row per configured voice; a short, hollow or cut-off file would fail the load, or
-    index past the end, on every start)."""
+    placeholder voice is exactly the float32 ``[1, speaker_dim, 0]`` latent ``_split_voice_weights``
+    writes (a byte-consistent tensor of another shape is discarded by strict loading and every
+    request then fails), and the vectors file is float32 ``[n_voices, d_model]`` (one row per
+    configured voice; a short, hollow or cut-off file would fail the load, or index past the
+    end, on every start)."""
     for rel in (DEFAULT_VOICE_FILE, VOICE_VECTORS_FILE):
         if (final / rel).is_symlink():
             raise ValueError(f"{rel} is a symlink")
-    if "speaker_wavs" not in _safetensors_header(final / DEFAULT_VOICE_FILE):
-        raise ValueError("placeholder voice has no speaker_wavs tensor")
+    prompt = _safetensors_header(final / DEFAULT_VOICE_FILE).get("speaker_wavs")
+    if not isinstance(prompt, dict) or (prompt.get("dtype"), prompt.get("shape")) != (
+        "F32",
+        [1, speaker_dim, 0],
+    ):
+        raise ValueError(f"placeholder voice {prompt!r} is not float32 [1, {speaker_dim}, 0]")
     vectors = _safetensors_header(final / VOICE_VECTORS_FILE).get("voices")
     if not isinstance(vectors, dict) or (vectors.get("dtype"), vectors.get("shape")) != (
         "F32",
@@ -432,7 +461,9 @@ def _view_is_current(final: Path, snapshot: str) -> bool:
                 k.startswith(_VOICE_KEY_PREFIX) for k in _safetensors_header(final / weights)
             ):
                 return False
-            _check_generated_outputs(final, len(voices), cfg["flow_lm"]["d_model"])
+            _check_generated_outputs(
+                final, len(voices), cfg["flow_lm"]["d_model"], int(cfg["mimi"]["dimension"])
+            )
             with open(final / SOURCE_STAMP_FILE, encoding="utf-8") as fh:
                 built_from = json.load(fh)
             if built_from != _source_stamp(os.path.join(snapshot, weights), voices):
@@ -467,7 +498,9 @@ def _dest_lock(final: Path) -> Iterator[None]:
 # they cannot drift apart; group 1 is the builder's pid (a live builder's dir is never swept).
 TMP_NAME_RE = re.compile(r"\..+\.tmp-(\d+)-\d+")
 # A not-current view found at the very path a new one is published to is renamed to
-# ``.<name>.old-<pid>-<ns>`` (never deleted in place); ``phonon._sweep_superseded`` reclaims it.
+# ``.<name>.old-<pid>-<ns>`` (never deleted in place, and never swept: see the threat model).
+# The ``compat-`` prefix is the one ``phonon._compat_dest`` chooses (a test keeps them in step).
+# Not part of ``__all__``: nothing in ``phonon.py`` matches it any more.
 ASIDE_NAME_RE = re.compile(r"\.compat-.+\.old-\d+-\d+")
 
 
@@ -513,7 +546,12 @@ def _fresh_tmp(final: Path) -> Path:
     return tmp
 
 
-def build_compat_dir(snapshot: str, dest: str) -> str:
+class SnapshotChanged(RuntimeError):
+    """The snapshot no longer has the identity ``dest`` was named after: nothing was published
+    and the temp view is gone. The caller recomputes the identity and the name, and retries."""
+
+
+def build_compat_dir(snapshot: str, dest: str, identity: str | None = None) -> str:
     """Materialise ``dest``: every snapshot file symlinked except ``config.json`` (the
     rewritten one) and, for a voice-table model, the files the build generates. An existing
     ``dest`` is reused only while it is still exactly the view of ``snapshot``
@@ -524,8 +562,12 @@ def build_compat_dir(snapshot: str, dest: str) -> str:
     aside (``ASIDE_NAME_RE``), never removed while a server may be reading it. The temp view is
     itself re-validated against the snapshot under the lock, right before it is published: one
     that went stale while it was being built (the snapshot changed in between) is rebuilt there
-    once, never published. ``ValueError`` for a snapshot whose entries or ``weights_name``
-    collide with the files the build writes. Returns ``dest``."""
+    once, never published. ``identity`` is the ``snapshot_identity`` ``dest`` was named after
+    (pass it whenever the name carries one): under the lock, right before anything is moved or
+    published, the snapshot's identity must still equal it, else ``SnapshotChanged`` (a view
+    must never be published at the path of a snapshot it was not built from, nor move a
+    server's view aside for one). ``ValueError`` for a snapshot whose entries or
+    ``weights_name`` collide with the files the build writes. Returns ``dest``."""
     final = Path(dest)
     if final.is_dir() and _view_is_current(final, snapshot):
         return str(final)
@@ -548,6 +590,8 @@ def build_compat_dir(snapshot: str, dest: str) -> str:
                         f"compat view of {snapshot} was not current when it was built; the "
                         "snapshot is changing under the build"
                     )
+            if identity is not None and snapshot_identity(snapshot) != identity:
+                raise SnapshotChanged(f"{snapshot} changed after {final.name} was named")
             if os.path.lexists(final):
                 os.rename(final, _aside_sibling(final))  # atomic: never a half-removed view
             try:
