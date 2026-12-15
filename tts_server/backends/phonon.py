@@ -342,7 +342,7 @@ def _sweep_stale_tmp(parent: Path, max_age_s: float = _STALE_TMP_AGE_S) -> None:
 
 def _ensure_quantized(snapshot_path: str, sha: str, bits: int) -> str:
     """Return a complete quantized dir, building it if absent. Crash-safe: convert
-    into a sibling temp dir, then atomically rename; a dir that already exists (a
+    into a sibling temp dir, then ``phonon_compat.publish`` it; a dir that already exists (a
     prior run or a concurrent start) is reused without converting. Any failure
     removes the temp dir, leaves no final dir and propagates (no fp fallback)."""
     final = _quantized_dir(sha, bits)
@@ -355,13 +355,7 @@ def _ensure_quantized(snapshot_path: str, sha: str, bits: int) -> str:
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         _quantize(snapshot_path, str(tmp), bits)
-        phonon_compat.sync_tree(tmp)
-        try:
-            os.rename(tmp, final)
-        except OSError:
-            if not final.is_dir():  # not a lost race: a real failure
-                raise
-        phonon_compat.sync_parent(final)
+        phonon_compat.publish(tmp, final)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return str(final)
@@ -456,7 +450,7 @@ def _pinned_view_for(snapshot: str, sha: str) -> str:
 
 def _private_view_dest() -> str:
     """A fresh path for this process's private compat view, checked for loader-breaking
-    characters. No I/O: ``start()`` takes it (and registers its removal) before the build."""
+    characters. No I/O."""
     dest = phonon_compat.private_view_path(_phonon_cache())
     _require_loader_path(str(dest), "the compat view path", _FIX_XDG)
     return str(dest)
@@ -474,21 +468,55 @@ def _remove_private_view(path: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _drop_private_view(view: str | None, hook: Any) -> None:
-    """Remove a private view taken off a backend and unregister its atexit hook."""
-    if view is not None:
-        _remove_private_view(view)
-        atexit.unregister(hook)
+class _PrivateView:
+    """One private compat view (``_private_view_dest``) and the ONE owner of its removal. The
+    dir is removed exactly once, as soon as it is both released and not being built: by
+    ``release()``, or by the build thread as it ends if ``release()`` came first. No coroutine
+    waits for the build, so cancelling ``start()`` or ``close()`` at any point cannot strand
+    the dir. An atexit hook, dropped on removal, covers a process that never releases it."""
+
+    def __init__(self) -> None:
+        self.path = _private_view_dest()
+        self._lock = threading.Lock()
+        self._building = self._released = False
+        self._atexit = functools.partial(_remove_private_view, self.path)
+        atexit.register(self._atexit)
+
+    def build(self, snapshot: str) -> str:
+        """Build the view of ``snapshot`` (``_private_view_for``). Runs on a worker thread."""
+        with self._lock:
+            if self._released:
+                raise RuntimeError("phonon: private compat view released before its build")
+            self._building = True
+        try:
+            return _private_view_for(snapshot, self.path)
+        finally:
+            with self._lock:
+                self._building = False
+                remove = self._released
+            if remove:
+                self._remove()
+
+    def release(self) -> None:
+        """Remove the view now, or when its build ends. Idempotent."""
+        with self._lock:
+            remove = not (self._released or self._building)
+            self._released = True
+        if remove:
+            self._remove()
+
+    def _remove(self) -> None:
+        atexit.unregister(self._atexit)
+        _remove_private_view(self.path)
 
 
-def _voice_table(model: Any, compat_path: str) -> tuple[dict[str, int], Any, Any] | None:
+def _voice_table(model: Any, view: str) -> tuple[dict[str, int], Any, Any] | None:
     """``phonon-9v``: ``(slug -> row of the per-voice conditioning array, that array, the
     model's base conditioning)``, or ``None`` for a view without a voice table. Each slug's row
     is the index of its ``voice_name`` value in the table. The table is read from the VIEW
     (recorded when its vectors were split), never the live snapshot, which can be edited after
-    the build and would then name the wrong row. Runs on a worker thread and returns its result
-    instead of storing it: a cancelled ``start()`` must not leave state behind."""
-    ids = phonon_compat.view_voice_ids(compat_path)
+    the build and would then name the wrong row. Runs on a worker thread."""
+    ids = phonon_compat.view_voice_ids(view)
     if ids is None:
         return None
     index: dict[str, int] = {}
@@ -499,7 +527,7 @@ def _voice_table(model: Any, compat_path: str) -> tuple[dict[str, int], Any, Any
                 "the repo changed under the pin?"
             )
         index[slug] = ids.index(value)
-    vectors = phonon_compat.load_voice_vectors(compat_path)
+    vectors = phonon_compat.load_voice_vectors(view)
     # mlx does not bounds-check an index: a short or stale vector array would silently
     # read the wrong row (or past the end) at synthesis time.
     rows = len(vectors)
@@ -536,6 +564,13 @@ def _download_voice(
             cache_dir=cache_dir,
         )
     )
+
+
+def _select_voice(model: Any, table: tuple[dict[str, int], Any, Any], slug: str) -> None:
+    """``phonon-9v``: set the model's conditioning to its base plus ``slug``'s vector from
+    ``table`` (``_voice_table``). The caller holds the Metal lock."""
+    index, vectors, base = table
+    model.flow_lm._conditioning_embedding = base + vectors[index[slug]]
 
 
 class PhononTruncationError(RuntimeError):
@@ -684,10 +719,10 @@ def fetch_live_voice_catalog() -> list[dict]:
 class PhononBackend:
     """mlx-audio Phonon backend (Apple Silicon). Lazy-imports ``mlx_audio``.
 
-    Lifecycle: ``start()`` / ``close()`` are not meant to overlap. A ``start()`` that raises
-    leaves the backend as constructed; a cancelled one must be followed by ``close()`` before
-    the backend is started again. Executor work a cancelled ``start()`` leaves running never
-    writes backend state: only the coroutine assigns its results."""
+    Lifecycle: ``start()`` / ``close()`` are not meant to overlap. ``start()`` works on locals
+    and assigns the backend's state once, after its last await, so one that raises or is
+    cancelled leaves the backend as it was. A private compat view belongs to a
+    ``_PrivateView``: ``start()`` releases it on failure or cancel, ``close()`` on stop."""
 
     backend_name = "phonon"
 
@@ -704,11 +739,8 @@ class PhononBackend:
         )
         self._metal_lock = threading.Lock()
         self._reset_model_state()
-        # The private compat view of an unpinned local snapshot (removed by ``close()``), and
-        # the atexit hook that removes it if the process ends without ``close()``.
-        self._private_view: str | None = None
-        self._private_view_atexit: Any = None
-        self._private_build: asyncio.Future | None = None
+        # The private compat view of an unpinned local snapshot (released by ``close()``).
+        self._private_view: _PrivateView | None = None
         self._languages: list[str] = list(_STATIC_LANGUAGES)
 
     def _reset_model_state(self) -> None:
@@ -727,26 +759,24 @@ class PhononBackend:
         # snapshot of a small checkpoint, which ``_model_id_is_small`` cannot see).
         self._compat_loaded = False
 
-    def _take_private_view(self) -> tuple[str | None, Any, asyncio.Future | None]:
-        """Detach ``(view, atexit hook, build)`` from the backend before any await, so a
-        ``start()`` that runs meanwhile owns its own view and nobody else removes it."""
-        taken = (self._private_view, self._private_view_atexit, self._private_build)
-        self._private_view = self._private_view_atexit = self._private_build = None
-        return taken
-
     # -- startup ----------------------------------------------------------------
 
     async def start(self) -> None:
+        views: list[_PrivateView] = []
         try:
-            await self._start()
-        except Exception:
-            # Any private build has finished here (the error came from awaiting it, or later).
-            self._reset_model_state()
-            view, hook, _build = self._take_private_view()
-            _drop_private_view(view, hook)
+            model, rate, voice_paths, table, compat_loaded = await self._start(views.append)
+        except BaseException:
+            for view in views:
+                view.release()
             raise
+        self._private_view = views[0] if views else None
+        self._loaded_model, self.sample_rate = model, rate
+        self._voice_paths, self._compat_loaded = voice_paths, compat_loaded
+        self._voice_index, self._voice_vectors, self._base_cond = table or ({}, None, None)
 
-    async def _start(self) -> None:
+    async def _start(self, own: Any) -> tuple[Any, int, dict[str, str | None], Any, bool]:
+        """Load the model; returns ``(model, rate, voice paths, voice table, compat_loaded)``
+        and writes no backend state. ``own`` receives the private view, if one is created."""
         loop = asyncio.get_running_loop()
 
         pin, bits = _resolve_pin(self._model_id)
@@ -784,42 +814,34 @@ class PhononBackend:
                 "any commercial use",
                 pin[0],
             )
-        if phonon_compat.snapshot_needs_compat(local_path):
+        # A pinned small model always goes through a view, so a snapshot without its config
+        # is refused as incomplete instead of being handed to mlx-audio as is.
+        compat_loaded = (
+            pin is not None and pin[0] in _SMALL_REPOS
+        ) or phonon_compat.snapshot_needs_compat(local_path)
+        table = None
+        if compat_loaded:
             if pin is not None:
-                compat_path = await loop.run_in_executor(
+                view = await loop.run_in_executor(
                     None, lambda: _pinned_view_for(local_path, pin[1])
                 )
             else:
-                # Owned (close + atexit) before the build is dispatched: a cancelled start()
-                # cannot stop the worker thread, which may still create the view afterwards.
-                dest = _private_view_dest()
-                self._private_view = dest
-                self._private_view_atexit = functools.partial(_remove_private_view, dest)
-                atexit.register(self._private_view_atexit)
-                self._private_build = loop.run_in_executor(
-                    None, lambda: _private_view_for(local_path, dest)
-                )
-                # Shielded so that cancelling start() leaves this future running: close()
-                # waits on it before it removes the view.
-                compat_path = await asyncio.shield(self._private_build)
-            logger.info("phonon: loading through the small-model compat shim (%s)", compat_path)
-            self._compat_loaded = True
-            model = await loop.run_in_executor(None, lambda: _load_model_compat(compat_path))
-            self._loaded_model = model
-            table = await loop.run_in_executor(None, lambda: _voice_table(model, compat_path))
-            if table is not None:
-                self._voice_index, self._voice_vectors, self._base_cond = table
+                private = _PrivateView()
+                own(private)
+                view = await loop.run_in_executor(None, private.build, local_path)
+            logger.info("phonon: loading through the small-model compat shim (%s)", view)
+            model = await loop.run_in_executor(None, lambda: _load_model_compat(view))
+            table = await loop.run_in_executor(None, lambda: _voice_table(model, view))
         else:
             if pin is None:  # a user-supplied path loaded as given (a pinned one is a cache dir)
                 _require_loader_path(local_path, "the model path", _FIX_LOCAL)
-            self._loaded_model = await loop.run_in_executor(None, lambda: _load_model(local_path))
-        rate = getattr(self._loaded_model, "sample_rate", None)
+            model = await loop.run_in_executor(None, lambda: _load_model(local_path))
+        rate = getattr(model, "sample_rate", None)
         if not rate:
             raise RuntimeError(
                 "phonon: model.sample_rate is missing after load() — cannot advertise "
                 "the rate contract"
             )
-        self.sample_rate = int(rate)
         ceiling = _CHUNK_FRAMES_CEILINGS.get(pin) if pin is not None else None
         if pin is None:
             # The 560-frame / 12.5 Hz ceiling was measured only on the pinned model
@@ -837,32 +859,39 @@ class PhononBackend:
                 pin[0],
                 pin[1],
             )
-        elif not _install_chunk_tripwire(self._loaded_model, ceiling):
+        elif not _install_chunk_tripwire(model, ceiling):
             logger.warning(
                 "phonon: model has no _generate_audio_stream_short_text (mlx-audio changed?); "
                 "the ~45 s sentence-chunk truncation guard is OFF"
             )
 
-        self._voice_paths = await loop.run_in_executor(None, self._resolve_voices)
+        index = table[0] if table is not None else None
+        voice_paths = await loop.run_in_executor(
+            None, lambda: self._resolve_voices(index, compat_loaded)
+        )
 
-        verify_generate_signature(self._loaded_model, list(_PHONON_EXTRAS), "phonon", logger=logger)
+        verify_generate_signature(model, list(_PHONON_EXTRAS), "phonon", logger=logger)
         logger.info(
             "phonon: voices voices_revision=%s advertised=%s",
             phonon_voices.VOICES_REPO_SHA,
-            list(self._voice_paths),
+            list(voice_paths),
         )
 
-        await loop.run_in_executor(None, self._warmup)
+        await loop.run_in_executor(None, lambda: self._warmup(model, table))
+        return model, int(rate), voice_paths, table, compat_loaded
 
-    def _resolve_voices(self) -> dict[str, str | None]:
+    def _resolve_voices(
+        self, voice_index: dict[str, int] | None = None, compat_loaded: bool = False
+    ) -> dict[str, str | None]:
         """``default`` first, then each enabled catalog voice that resolved to an
         existing absolute local ``.safetensors`` file whose path mlx-audio can use.
         Unknown / unfetchable / unusable names are skipped with a warning (never
-        fatal, never substituted)."""
+        fatal, never substituted). A voice-table model (``voice_index``) advertises its
+        table; one loaded through the compat shim only its default voice."""
         paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
-        if self._voice_index:
-            return {slug: None for slug in self._voice_index}
-        if self._compat_loaded or self._model_id_is_small():
+        if voice_index:
+            return {slug: None for slug in voice_index}
+        if compat_loaded or self._model_id_is_small():
             if self._enabled_voices:
                 logger.info(
                     "phonon: %s ignored for %s (only the shipped default voice is advertised)",
@@ -922,10 +951,8 @@ class PhononBackend:
 
     def _apply_voice(self, slug: str) -> None:
         """Set the conditioning for ``slug`` (caller holds the Metal lock)."""
-        flow = self._loaded_model.flow_lm
-        flow._conditioning_embedding = (
-            self._base_cond + self._voice_vectors[self._voice_index[slug]]
-        )
+        table = (self._voice_index, self._voice_vectors, self._base_cond)
+        _select_voice(self._loaded_model, table, slug)
 
     def _model_id_is_small(self) -> bool:
         pin, _bits = _resolve_pin(self._model_id)
@@ -944,12 +971,12 @@ class PhononBackend:
             logger.warning("phonon: voice %r could not be fetched (%s); skipped", slug, exc)
             return None
 
-    def _warmup(self) -> None:
+    def _warmup(self, model: Any, table: Any) -> None:
         try:
             with self._metal_lock:
-                if self._voice_index:
-                    self._apply_voice(_NINE_VOICES[0][0])
-                for _ in self._loaded_model.generate(
+                if table is not None:
+                    _select_voice(model, table, _NINE_VOICES[0][0])
+                for _ in model.generate(
                     "Hello there.",
                     stream=True,
                     streaming_interval=_STREAMING_INTERVAL,
@@ -1014,10 +1041,9 @@ class PhononBackend:
 
     async def close(self) -> None:
         self._reset_model_state()
-        view, hook, build = self._take_private_view()
-        if build is not None:
-            await asyncio.wait({build})  # never raises; the build's own error was start()'s
-        _drop_private_view(view, hook)
+        view, self._private_view = self._private_view, None
+        if view is not None:
+            view.release()
 
 
 # --- prefetch hooks (``python -m tts_server prefetch --backend phonon``) -----------
@@ -1075,8 +1101,6 @@ def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
         snapshot = prefetch.cached_snapshot(
             prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
         )
-        if not phonon_compat.snapshot_needs_compat(snapshot):
-            return
         _pinned_view_for(snapshot, sha)
     except Exception as exc:  # noqa: BLE001 - best effort; serve rebuilds it
         message = f"phonon compat view for {repo} was not prebuilt (serve will build it): {exc}"
@@ -1134,7 +1158,9 @@ def prefetch_check_extra(model: str | None) -> dict:
     except Exception:  # noqa: BLE001 - not cached: the snapshot row already says so
         return {}
     try:
-        if not phonon_compat.snapshot_needs_compat(snapshot):
+        # As in ``start()``: a pinned small model always needs a view (a missing config.json
+        # is an incomplete snapshot), a local snapshot only when its config says so.
+        if pin is None and not phonon_compat.snapshot_needs_compat(snapshot):
             return {}
         phonon_compat.check_snapshot(snapshot)
     except (OSError, ValueError) as exc:

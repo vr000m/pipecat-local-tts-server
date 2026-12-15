@@ -80,9 +80,8 @@ __all__ = [
     "load_voice_vectors",
     "loader_patches",
     "private_view_path",
+    "publish",
     "snapshot_needs_compat",
-    "sync_parent",
-    "sync_tree",
     "tmp_sibling",
     "view_voice_ids",
 ]
@@ -107,7 +106,7 @@ CONFIG_FILE = "config.json"
 _COND_DIR = os.path.dirname(VOICE_VECTORS_FILE)
 
 # --- mlx-audio 0.6.11 ``pocket_tts`` loader facts ----------------------------------------------
-# What the completeness check (``_require_loader_files``) and the view layout
+# What the completeness check (``loader_files``) and the view layout
 # (``_snapshot_links``) assume about the loader. Re-check them on every mlx-audio pin bump:
 # ``test_the_pocket_tts_loader_facts_still_hold`` (tests/test_phonon_compat.py) reads each one
 # off the installed source and fails when it moves.
@@ -304,20 +303,20 @@ def _snapshot_links(cfg: dict[str, Any], snapshot: str) -> list[str]:
     return links
 
 
-def view_voice_ids(compat_path: str) -> list[str] | None:
+def view_voice_ids(view: str) -> list[str] | None:
     """The ordered voice ids the view's vectors were split for, as written at build time, or
     ``None`` for a view with no voice table. Only a build that splits a voice table writes a
     real ``cond`` directory into the view; any other view's ``cond`` (if any) is a link to the
     snapshot's own entry, which is never read. ``ValueError`` for a malformed record."""
-    cond = os.path.join(compat_path, _COND_DIR)
+    cond = os.path.join(view, _COND_DIR)
     if os.path.islink(cond) or not os.path.isdir(cond):
         return None
     try:
-        ids = _read_regular_json(os.path.join(compat_path, VOICE_IDS_FILE))
+        ids = _read_regular_json(os.path.join(view, VOICE_IDS_FILE))
     except (OSError, ValueError) as exc:
-        raise ValueError(f"unreadable voice record in {compat_path}: {exc}") from exc
+        raise ValueError(f"unreadable voice record in {view}: {exc}") from exc
     if not isinstance(ids, list) or not ids or not all(isinstance(v, str) for v in ids):
-        raise ValueError(f"{compat_path}: the voice record holds no usable voice ids")
+        raise ValueError(f"{view}: the voice record holds no usable voice ids")
     return ids
 
 
@@ -352,56 +351,67 @@ def tmp_sibling(final: Path) -> Path:
     return final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
 
 
-def _confined(name: Any) -> str | None:
-    """``name`` normalised, if it is a relative path that stays inside the dir it is joined to
-    (no absolute path, no ``..`` escape, no NUL), else ``None``. Lexical on purpose: a Hugging
-    Face snapshot's files are links into ``../../blobs``, so a resolved path always leaves it."""
-    if not isinstance(name, str) or not name or "\0" in name or os.path.isabs(name):
+def _tokenizer_name(cfg: dict[str, Any]) -> str | None:
+    """The config's ``tokenizer_name`` (``None`` if unset or empty: the loader skips it).
+    ``ValueError`` unless it is a relative path in normal form (``a/b.model``: no ``.``,
+    ``..`` or ``//`` part). The loader joins it to the view as written, so only then is the
+    file checked here, in the snapshot, the file the loader opens through the view."""
+    name = cfg.get("tokenizer_name")
+    if not name:
         return None
-    norm = os.path.normpath(name)
-    if norm == os.curdir or norm == os.pardir or norm.startswith(os.pardir + os.sep):
-        return None
-    return norm
+    if (
+        not isinstance(name, str)
+        or "\0" in name
+        or os.path.isabs(name)
+        or os.path.normpath(name) != name
+        or os.pardir in name.split(os.sep)
+    ):
+        raise ValueError(f"unsupported tokenizer_name in config.json: {name!r}")
+    return name
 
 
-def _require_loader_files(cfg: dict[str, Any], snapshot: str) -> None:
-    """``ValueError`` unless ``snapshot`` holds every file mlx-audio 0.6.11's ``pocket_tts``
-    loader reads from the view: the weights (the ``weights_name`` file a voice-table build
-    splits, else any top-level ``WEIGHTS_GLOB`` match besides the default voice), a tokenizer
-    (the config's ``tokenizer_name`` if it is a confined relative path, else one of
-    ``TOKENIZER_NAMES``; with none the loader resolves a relative path and fails) and, for a
-    model without a voice table, ``default-voice.safetensors`` (the only voice it has; without
-    it mlx-audio falls back to a foreign voice). huggingface_hub returns a PARTIAL snapshot
-    offline when it has no cached tree listing; a pinned view built from one would be published
-    and reused for good."""
-    entries = {e for e in os.listdir(snapshot) if os.path.isfile(os.path.join(snapshot, e))}
-    missing: list[str] = []
+def loader_files(cfg: dict[str, Any], snapshot: str) -> list[str]:
+    """The files, relative to the view, that mlx-audio 0.6.11's ``pocket_tts`` loader opens
+    from a view of ``snapshot``, joined as the loader joins them: ``config.json``; the weights
+    (the ``weights_name`` file a voice-table build splits, else every top-level
+    ``WEIGHTS_GLOB`` match but the default voice); the tokenizer (the first of
+    ``tokenizer_name`` and ``TOKENIZER_NAMES`` the view holds; a voice-table view does not link
+    ``SHADOWING_DIRS``, see ``_snapshot_links``); and, without a voice table,
+    ``default-voice.safetensors`` (the only voice; without it mlx-audio falls back to a foreign
+    one). Where the loader would find nothing, the entry is the name it tries first. The ONE
+    completeness rule: a view is built only if every entry is a regular file in the snapshot
+    (``_checked_snapshot``), which serve, the build and ``prefetch --check`` all go through."""
     voice_table = voice_ids(cfg) is not None
+    files = [CONFIG_FILE]
     if voice_table:
-        if (weights := weights_name(cfg)) not in entries:
-            missing.append(weights)
+        files.append(weights_name(cfg))
     else:
-        if not any(
-            fnmatch.fnmatchcase(e, WEIGHTS_GLOB)
+        weights = sorted(
+            e
+            for e in os.listdir(snapshot)
+            if fnmatch.fnmatchcase(e, WEIGHTS_GLOB)
             and not e.startswith(".")
             and e != DEFAULT_VOICE_FILE
-            for e in entries
-        ):
-            missing.append(f"a {WEIGHTS_GLOB} weights file")
-        if DEFAULT_VOICE_FILE not in entries:
-            missing.append(DEFAULT_VOICE_FILE)
-    tokenizers = [t for t in (_confined(cfg.get("tokenizer_name")), *TOKENIZER_NAMES) if t]
-    # A voice-table view does not link these dirs (``_snapshot_links``): a tokenizer in one is
-    # not in the view.
-    if voice_table:
-        tokenizers = [t for t in tokenizers if _norm(t.split(os.sep)[0]) not in SHADOWING_DIRS]
-    if not any(os.path.isfile(os.path.join(snapshot, t)) for t in tokenizers):
-        missing.append("a tokenizer (tokenizer_name / " + " / ".join(TOKENIZER_NAMES) + ")")
-    if missing:
-        raise ValueError(
-            f"snapshot {snapshot} is incomplete (missing {', '.join(missing)}); it may be a "
-            "partial download: fetch it again with network access"
         )
+        files += weights or [_DEFAULT_WEIGHTS_NAME]
+        files.append(DEFAULT_VOICE_FILE)
+    tokenizers = [
+        t
+        for t in (_tokenizer_name(cfg), *TOKENIZER_NAMES)
+        if t and not (voice_table and _norm(t.split(os.sep)[0]) in SHADOWING_DIRS)
+    ]
+    found = [t for t in tokenizers if os.path.isfile(os.path.join(snapshot, t))]
+    files.append((found or tokenizers)[0])
+    return files
+
+
+def _incomplete(snapshot: str, missing: list[str]) -> ValueError:
+    """huggingface_hub returns a PARTIAL snapshot offline when it has no cached tree listing;
+    a pinned view built from one would be published and reused for good."""
+    return ValueError(
+        f"snapshot {snapshot} is incomplete (missing {', '.join(missing)}); it may be a "
+        "partial download: fetch it again with network access"
+    )
 
 
 # Errnos that mean "this filesystem / file kind cannot flush", not "the data did not reach the
@@ -436,33 +446,47 @@ def fsync_path(path: str | Path) -> None:
         os.close(fd)
 
 
-def sync_parent(final: Path) -> None:
-    """Flush the dir entry of ``final`` after its rename, best effort. Not fatal: ``final`` is
-    already published and complete, and failing the start would not unpublish it; if the name
-    is lost to a power loss, the next start just builds it again."""
-    with contextlib.suppress(OSError):
-        fsync_path(final.parent)
+def _raise(exc: OSError) -> None:
+    raise exc
 
 
-def sync_tree(root: Path) -> None:
-    """``fsync_path`` every regular file and directory under ``root`` (symlinks are not followed:
-    they point into an immutable snapshot), so a dir published by renaming ``root`` can never
-    hold a torn file after a power loss."""
-    for dirpath, _dirnames, filenames in os.walk(root):
+def publish(tmp: Path, final: Path) -> None:
+    """Publish the finished temp dir ``tmp`` as ``final``, the one way a view or a quantized
+    dir appears. First every regular file and directory in ``tmp`` is flushed (``fsync_path``;
+    symlinks point into an immutable snapshot and are not followed); a scan error is raised,
+    not skipped, so a dir that was not fully flushed never reaches the rename. Then one atomic
+    rename; a rename that fails because a finished ``final`` is already there is a lost race,
+    not an error. Last, the parent is flushed, best effort: ``final`` is already published, and
+    if the name is lost to a power loss the next start builds it again."""
+    for dirpath, _dirnames, filenames in os.walk(tmp, onerror=_raise):
         for name in filenames:
             path = os.path.join(dirpath, name)
             if not os.path.islink(path):
                 fsync_path(path)
         fsync_path(dirpath)
+    try:
+        os.rename(tmp, final)
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not final.is_dir():
+            raise
+    with contextlib.suppress(OSError):
+        fsync_path(final.parent)
 
 
 def _checked_snapshot(snapshot: str) -> tuple[dict[str, Any], dict[str, str]]:
     """``(config, {entry: link target})`` of a snapshot a view can be built from, after every
     refusal the build makes before it writes anything: a colliding entry, an incomplete
-    snapshot (``_require_loader_files``), a dangling link. Reads only the config and the dir."""
-    cfg = read_config(snapshot)
+    snapshot (``loader_files``; also a missing ``config.json``), a dangling link. Reads only
+    the config and the dir."""
+    try:
+        cfg = read_config(snapshot)
+    except FileNotFoundError as exc:
+        raise _incomplete(snapshot, [CONFIG_FILE]) from exc
     names = _snapshot_links(cfg, snapshot)
-    _require_loader_files(cfg, snapshot)
+    files = loader_files(cfg, snapshot)
+    missing = [f for f in files if not os.path.isfile(os.path.join(snapshot, f))]
+    if missing:
+        raise _incomplete(snapshot, missing)
     targets = {name: os.path.realpath(os.path.join(snapshot, name)) for name in names}
     for name, target in targets.items():
         if not os.path.exists(target):
@@ -504,8 +528,8 @@ def build_pinned_view(snapshot: str, dest: str) -> str:
     symlinked except ``config.json`` (the rewritten one) and, for a voice-table model, the files
     the build generates. ``dest`` only ever appears by an atomic rename of a complete temp view,
     so an existing ``dest`` is complete and is returned as is. Otherwise, under ``_dest_lock``,
-    it is built into an empty temp sibling, flushed to disk (``sync_tree``) and renamed into
-    place; a failed build leaves no ``dest`` and no temp dir. Never deletes or renames an
+    it is built into an empty temp sibling and published (``publish``: flush, then rename); a
+    failed build leaves no ``dest`` and no temp dir. Never deletes or renames an
     existing ``dest``. ``ValueError`` for a hostile, ambiguous or incomplete snapshot (see
     ``_build_into``). Returns ``dest``."""
     final = Path(dest)
@@ -520,14 +544,7 @@ def build_pinned_view(snapshot: str, dest: str) -> str:
         tmp.mkdir()
         try:
             _build_into(tmp, snapshot)
-            sync_tree(tmp)
-            try:
-                os.rename(tmp, final)
-            except OSError as exc:
-                # Only a finished view already at ``dest`` counts as a lost race.
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not final.is_dir():
-                    raise
-            sync_parent(final)
+            publish(tmp, final)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return str(final)
@@ -603,11 +620,11 @@ def _split_voice_weights(
     mx.save_safetensors(str(dest / VOICE_VECTORS_FILE), {"voices": vectors})
 
 
-def load_voice_vectors(compat_path: str) -> Any:
+def load_voice_vectors(view: str) -> Any:
     """The ``[n_voices, d_model]`` per-voice conditioning array written by the build."""
     import mlx.core as mx  # type: ignore
 
-    return mx.load(os.path.join(compat_path, VOICE_VECTORS_FILE))["voices"]
+    return mx.load(os.path.join(view, VOICE_VECTORS_FILE))["voices"]
 
 
 @contextlib.contextmanager

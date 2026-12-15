@@ -1,11 +1,12 @@
 """fish_tts — Fish Audio S2 Pro backend (mlx-audio 0.6.11, ``fish_qwen3_omni``).
 
-``fish_tts`` is a **segment-level** backend, like ``dia`` — Fish's ``generate()``
-explicitly raises ``NotImplementedError`` on ``stream=True`` (Phase 0 Q3
-source-confirmed), so this backend drains ``generate(text, stream=False,
-**extras)`` through the same shared ``_stream_util.stream_generate`` bridge
-every other backend uses and advertises **``streaming:false``**. No server-side
-change.
+``fish_tts`` is a **segment-level** backend, like ``dia``. Phase 0 (mlx-audio 0.4.x) found
+that Fish's ``generate()`` raised ``NotImplementedError`` on ``stream=True``. In 0.6.11
+``generate(stream=True)`` yields chunks (``_generate_stream``); only ``batch_generate``
+still raises. This backend has not adopted that path: it drains
+``generate(text, stream=False, **extras)`` through the same shared
+``_stream_util.stream_generate`` bridge every other backend uses and advertises
+**``streaming:false``**. No server-side change.
 
 Phase 0 (2026-08-06, ``mlx-community/fish-audio-s2-pro``) verified:
 

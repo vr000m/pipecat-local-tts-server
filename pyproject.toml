@@ -131,8 +131,8 @@ dia = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # first ``serve``. See README → "Backends & licenses".
 qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # Full server install with the Fish Audio S2 Pro mlx-audio backend (its own
-# plan) — a dia-derived ``streaming:false`` segment-level backend
-# (``generate(stream=True)`` raises ``NotImplementedError`` upstream). Default
+# plan) — a dia-derived ``streaming:false`` segment-level backend (it calls
+# ``generate(stream=False)``; mlx-audio 0.6.11's ``stream=True`` path is not adopted). Default
 # model is ``mlx-community/fish-audio-s2-pro``. No voice concept
 # (``voice_count: 0``; ``generate()`` discards ``voice`` unconditionally); no
 # voice cloning (``ref_audio``/``ref_text`` actively guarded out, decision

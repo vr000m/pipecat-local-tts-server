@@ -265,13 +265,17 @@ pinned like the 31M and fp only. Things to know:
     the compat format: it is built once, into an empty temp dir, and renamed into place under
     one lock file per cache dir (`.compat.lock`, kept). The build refuses a partial snapshot
     (no weights, no tokenizer, or for 8m / 15m no `default-voice.safetensors`), as Hugging Face
-    can return one offline. A tokenizer counts if it is `tokenizer.model`, `tokenizer.json` or
-    the config's `tokenizer_name`, a relative path to a file inside the snapshot.
-    `prefetch --check` runs the same test and reports such a snapshot as not cached. The build
-    flushes the view to disk before the rename. A flush I/O error (`EIO`, `ENOSPC`) fails the
-    build; only a filesystem that cannot flush at all is let through. A directory at that
-    name is therefore complete and is reused as is; a failed or interrupted build publishes
-    nothing. Nothing ever
+    can return one offline. A snapshot without `config.json` is incomplete too. A tokenizer
+    counts if it is `tokenizer.model`, `tokenizer.json` or the config's `tokenizer_name`.
+    That name must be a relative path in normal form inside the snapshot (no `.`, `..` or
+    `//` part). The loader joins it as written, so any other form is refused.
+    `serve` and `prefetch --check` run the same test, and `--check` reports such a snapshot
+    as not cached. The build flushes every file and directory of the view to disk before the
+    rename. An error while scanning or flushing fails the build, for example `EIO` or
+    `ENOSPC`. Only `EINVAL`, `ENOTSUP`, `EOPNOTSUPP` and `ENOSYS` are let through: they mean
+    the filesystem cannot flush. After the rename the parent directory is flushed too, best
+    effort; a failure there is ignored. A directory at that name is therefore complete and
+    is reused as is; a failed or interrupted build publishes nothing. Nothing ever
     deletes, moves or rebuilds a published view (a running server re-reads
     `default-voice.safetensors` through it on every utterance). A superseded view can only come
     from a pin bump, an mlx-audio upgrade or a compat-format bump; it is never deleted
@@ -284,8 +288,9 @@ pinned like the 31M and fp only. Things to know:
   - **An unpinned local `--model <dir>`** holding one of these checkpoints (a leading `~` is
     expanded first, as mlx-audio does) may be edited at any time, so its view is never cached:
     each `serve` process builds a private view in a hidden `.compat-local.tmp-<pid>-<ns>` dir,
-    uses it while it runs and removes it on shutdown, at exit, or when its start fails. `prefetch` builds nothing
-    for it. Editing a linked file in place while a server runs is the operator's
+    uses it while it runs and removes it on shutdown, at exit, or when its start fails or is
+    cancelled. A start cancelled mid-build removes the dir as soon as the build thread ends;
+    no further `close()` is needed. `prefetch` builds nothing for it. Editing a linked file in place while a server runs is the operator's
     responsibility: the server reads the edited file.
   - **Build safety.** The build writes all of its own files into the empty dir before linking
     any snapshot entry, and a link never overwrites, so it never writes through a snapshot
@@ -470,9 +475,10 @@ mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16 (mlx-audio 0.4.4):
 
 ## fish_tts capabilities (as shipped)
 
-A `streaming:false`, segment-level backend (mirrors the `dia` template —
-`generate(stream=True)` raises `NotImplementedError` upstream, so every commit's
-batches drain through the same non-streaming bridge). There is **no voice
+A `streaming:false`, segment-level backend (mirrors the `dia` template). The server
+calls `generate(stream=False)`, so every commit's batches drain through the same
+non-streaming bridge. mlx-audio 0.6.11's `generate(stream=True)` does yield chunks,
+but this backend has not adopted it; only `batch_generate(stream=True)` still raises. There is **no voice
 concept** (`voice_count: 0`): Fish's `generate()` deletes its `voice` parameter
 unconditionally, so a supplied `voice` is accepted by the server and structurally
 discarded by the backend — even more absolute than `dia`'s discard, since Fish

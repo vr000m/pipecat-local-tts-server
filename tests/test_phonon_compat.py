@@ -171,9 +171,9 @@ def test_build_pinned_view_reuses_an_existing_dir(tmp_path):
 
 def test_build_pinned_view_failure_leaves_no_dir(tmp_path):
     snap = tmp_path / "empty-snap"
-    snap.mkdir()  # no config.json -> the build fails
+    snap.mkdir()  # no config.json -> an incomplete snapshot
     dest = tmp_path / "cache" / "compat-z"
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="incomplete .*missing config.json"):
         PC.build_pinned_view(str(snap), str(dest))
     assert not dest.exists()
     assert _ls(dest.parent) == []
@@ -263,9 +263,9 @@ async def test_small_model_loads_through_the_pinned_view_with_the_pinned_sha(
     repo = PH._MODEL_ALIASES[alias][0]
     assert repo in args and PH._REVISION_PINS[repo] in [*args, *kwargs.values()]
     assert seams.load_calls == []  # the plain loader is not used
-    (compat_path,) = seams.compat_loads
-    assert Path(compat_path).name.startswith(f"compat-{PH._REVISION_PINS[repo][:12]}-")
-    cfg = json.loads((Path(compat_path) / "config.json").read_text())
+    (view,) = seams.compat_loads
+    assert Path(view).name.startswith(f"compat-{PH._REVISION_PINS[repo][:12]}-")
+    cfg = json.loads((Path(view) / "config.json").read_text())
     assert cfg["mimi"]["seanet"]["dimension"] == 128
     assert backend.voices() == ["default"]
     assert backend.capabilities()["voice_count"] == 1
@@ -549,7 +549,7 @@ def _nine_snapshot_dir(tmp_path: Path) -> Path:
 
 def _st_bytes(tensors: dict[str, tuple[list[int], bytes]], dtype: str = "U8") -> bytes:
     """A structurally valid safetensors file (one ``dtype`` throughout, U8 unless given): what
-    the generated outputs of the real split look like to ``_safetensors_header``, without mlx."""
+    the generated outputs of the real split look like on disk, without mlx."""
     header: dict = {}
     data = b""
     for name, (shape, payload) in tensors.items():
@@ -1126,7 +1126,7 @@ def test_a_non_voice_table_snapshot_keeps_linking_every_safetensors_shard(tmp_pa
 
 
 def test_a_case_variant_of_the_weights_name_is_refused_by_the_build(tmp_path, monkeypatch):
-    """What ``weights_name`` used to refuse by listing the snapshot: now ``_expected_view``
+    """What ``weights_name`` used to refuse by listing the snapshot: now ``_snapshot_links``
     does, for every written name, from the one listing the build uses."""
     calls = _stub_split(monkeypatch)
     snap = _nine_snapshot_with(tmp_path, weights_name="Model.safetensors")
@@ -1155,10 +1155,10 @@ async def test_a_home_relative_local_small_snapshot_goes_through_the_compat_shim
     backend = PH.PhononBackend(model=f"~/{small_snapshot.name}")
     await backend.start()
     assert seams.load_calls == []  # not the plain loader that rejects the shim-only config
-    (compat_path,) = seams.compat_loads
-    assert Path(compat_path).name.startswith(".compat-local.tmp-")  # a private view
+    (view,) = seams.compat_loads
+    assert Path(view).name.startswith(".compat-local.tmp-")  # a private view
     # built from the expanded snapshot
-    assert os.path.realpath(Path(compat_path) / "model.safetensors") == os.path.realpath(
+    assert os.path.realpath(Path(view) / "model.safetensors") == os.path.realpath(
         small_snapshot / "model.safetensors"
     )
     await backend.close()
@@ -1718,7 +1718,7 @@ def test_a_failed_private_build_leaves_nothing(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     snap = tmp_path / "empty"
     snap.mkdir()  # no config.json
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match="incomplete .*missing config.json"):
         PH._private_view_for(str(snap), PH._private_view_dest())
     assert _private_views(tmp_path / "xdg" / "pipecat-tts-server" / "phonon") == []
 
@@ -1941,6 +1941,33 @@ def test_a_flush_error_fails_the_build_unless_the_filesystem_cannot_flush(
 
 
 @pytest.mark.parametrize("target", ["pinned view", "quantized dir"])
+def test_a_scan_error_in_the_temp_dir_fails_the_build_before_the_rename(
+    tmp_path, monkeypatch, target
+):
+    """A walk that skips an unreadable dir would flush nothing there and still publish it."""
+    real = os.scandir
+    faulted: list[str] = []
+
+    def scandir(path="."):
+        if (
+            not faulted
+            and isinstance(path, (str, os.PathLike))
+            and PC.TMP_NAME_RE.fullmatch(os.path.basename(os.fspath(path)))
+            and os.path.isdir(path)
+        ):
+            faulted.append(os.fspath(path))
+            raise OSError(errno.EIO, "injected scan error")
+        return real(path)
+
+    monkeypatch.setattr(PC.os, "scandir", scandir)
+    with pytest.raises(OSError) as info:
+        _publish(target, tmp_path, monkeypatch)
+    assert info.value.errno == errno.EIO and faulted
+    parent = tmp_path / ("cache" if target == "pinned view" else "xdg/pipecat-tts-server/phonon")
+    assert _ls(parent) == []  # nothing published, no temp dir left
+
+
+@pytest.mark.parametrize("target", ["pinned view", "quantized dir"])
 def test_a_failed_flush_of_the_parent_after_the_rename_keeps_the_published_dir(
     tmp_path, monkeypatch, target
 ):
@@ -2006,49 +2033,6 @@ async def test_a_restarted_backend_advertises_only_the_new_models_voices(
     assert backend._voice_vectors is None and backend._base_cond is None
 
 
-# -- a cancelled start() never strands its private view ------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup", ["close", "atexit"])
-@pytest.mark.parametrize("build_ok", [True, False])
-async def test_a_private_view_built_after_start_was_cancelled_is_still_removed(
-    seams, small_snapshot, monkeypatch, tmp_path, cleanup, build_ok
-):
-    registered: list = []
-    monkeypatch.setattr(PH.atexit, "register", registered.append)
-    monkeypatch.setattr(PH.atexit, "unregister", registered.remove)
-    started, release = threading.Event(), threading.Event()
-    real = PC.build_private_view
-
-    def slow_build(snapshot, dest):
-        started.set()
-        release.wait(10)
-        if not build_ok:
-            raise RuntimeError("build failed")
-        return real(snapshot, dest)
-
-    monkeypatch.setattr(PC, "build_private_view", slow_build)
-    backend = PH.PhononBackend(model=str(small_snapshot))
-    task = asyncio.create_task(backend.start())
-    while not started.is_set():
-        await asyncio.sleep(0.01)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    cache = tmp_path / "xdg" / "pipecat-tts-server" / "phonon"
-    if cleanup == "close":
-        asyncio.get_running_loop().call_later(0.05, release.set)  # the worker is still running
-        await backend.close()
-        assert registered == []
-    else:
-        release.set()
-        await asyncio.wait({backend._private_build})  # the worker finishes after start() left
-        (hook,) = registered
-        hook()  # what the interpreter runs at exit
-    assert _private_views(cache) == []
-
-
 # -- start()/close() lifecycle: no stale state, no stranded or stolen private view -------------
 
 
@@ -2085,19 +2069,17 @@ _OTHER_KIND = {"nine": "small", "small": "nine"}
 
 
 def _lifecycle_cells() -> list[tuple[str, str, str]]:
-    """(kind, start outcome, close timing). ``voice`` work exists only for the 9v table."""
+    """(kind, start outcome, close). ``voice`` work exists only for the 9v table. ``during`` /
+    ``cancelled``: close() runs (and is then cancelled) while the gated work still blocks;
+    ``overlap``: the backend is restarted while it still blocks."""
     cells = []
     for kind in ("nine", "small"):
         phases = ["build", "load", "voice"] if kind == "nine" else ["build", "load"]
-        cells.append((kind, "ok", "after"))
-        cells.append((kind, "ok", "never"))
-        for phase in phases:
-            for close in ("never", "during", "after"):
-                cells.append((kind, f"cancel@{phase}", close))
-        for phase in phases[1:]:
-            for close in ("never", "after"):
-                cells.append((kind, f"fail@{phase}", close))
-        cells.append((kind, "cancel@build", "overlap"))  # a start() during close()'s await
+        outcomes = ["ok", *(f"{a}@{p}" for a in ("cancel", "fail") for p in phases)]
+        for outcome in outcomes:
+            for close in ("never", "during", "cancelled", "once", "twice"):
+                cells.append((kind, outcome, close))
+        cells.append((kind, "cancel@build", "overlap"))
     return cells
 
 
@@ -2111,9 +2093,12 @@ def _fresh_model_state(backend) -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("kind", "outcome", "close"), _lifecycle_cells())
-async def test_start_and_close_never_leave_stale_state_or_a_stray_private_view(
+async def test_no_private_view_or_atexit_hook_outlives_start_and_close(
     seams, tmp_path, monkeypatch, kind, outcome, close
 ):
+    """start() x close() x restart: once every worker has finished, no private view dir and no
+    atexit hook is left unless a started backend is still open (its hook removes the dir at
+    exit), and the backend holds no state of a start() that failed or was cancelled."""
     from concurrent.futures import ThreadPoolExecutor
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
@@ -2145,54 +2130,44 @@ async def test_start_and_close_never_leave_stale_state_or_a_stray_private_view(
     task = asyncio.create_task(backend.start())
     if action == "ok":
         await task
-    elif action == "fail":
-        with pytest.raises(RuntimeError, match="gated failure"):
-            await task
-        assert _fresh_model_state(backend) == fresh  # a failed start leaves nothing behind
-        assert _private_views(cache) == [] and registered == []
     else:
-        while not gate.entered.is_set():
-            await asyncio.sleep(0.005)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        if action == "cancel":
+            while not gate.entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if action == "cancel" else RuntimeError):
             await task
+        assert _fresh_model_state(backend) == fresh
 
-    restarted = False
-    if close == "overlap":
+    restarted = close == "overlap"
+    if close in ("during", "cancelled"):
         closing = asyncio.create_task(backend.close())
-        await asyncio.sleep(0.01)  # close() is now awaiting the cancelled start's build
-        starting = asyncio.create_task(restart())
-        while not starting.done():
-            await asyncio.sleep(0.005)
-        gate.release.set()
-        await closing
-        await starting
-        restarted = True
-    elif close == "during":
-        loop.call_later(0.05, gate.release.set)
-        await backend.close()
+        await asyncio.sleep(0)  # close() runs up to its first await, if it has one
+        if close == "cancelled":
+            closing.cancel()
+        await asyncio.gather(closing, return_exceptions=True)
+    elif restarted:
+        await restart()
     gate.release.set()
     pool.shutdown(wait=True)  # every job a cancelled start() left running has finished
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
     loop.set_default_executor(ThreadPoolExecutor(4))
-    if close == "after":
+    for _ in range({"once": 1, "twice": 2}.get(close, 0)):
         await backend.close()
 
-    if close != "never" and not restarted:
-        assert _fresh_model_state(backend) == fresh  # nothing written back after close()
+    still_open = action == "ok" and close == "never"
+    if not (restarted or still_open):
         assert _private_views(cache) == [] and registered == []
-    if close == "never" and action != "fail":
-        # Not closed: the atexit hook still owns the view (and removes it at exit).
-        (hook,) = registered
-        hook()
+        assert _fresh_model_state(backend) == fresh
+        await restart()
+    view = backend._private_view
+    assert _private_views(cache) == [Path(view.path)] and registered == [view._atexit]
+    live_kind = kind if still_open else _OTHER_KIND[kind]
+    assert bool(backend._voice_index) == (live_kind == "nine")
+    if still_open:
+        registered[0]()  # what the interpreter runs at exit
         assert _private_views(cache) == []
         return
-    if not restarted:
-        await restart()
-    # Exactly the restarted model's own view is live and owned; closing it leaves nothing.
-    assert _private_views(cache) == [Path(backend._private_view)]
-    assert registered == [backend._private_view_atexit]
-    assert bool(backend._voice_index) == (_OTHER_KIND[kind] == "nine")
     await backend.close()
     assert _private_views(cache) == [] and registered == []
     assert _fresh_model_state(backend) == fresh
@@ -2201,19 +2176,25 @@ async def test_start_and_close_never_leave_stale_state_or_a_stray_private_view(
 # -- tokenizer_name: a confined relative path, as mlx-audio joins it to the model dir ------------
 
 
-# (tokenizer_name, file the snapshot holds instead of a root tokenizer or None, accepted?)
+# (tokenizer_name, file the snapshot holds instead of a root tokenizer or None, outcome). On
+# "ok" the held file is the one the loader opens.
 _TOKENIZER_CELLS = [
-    ("assets/tokenizer.model", "assets/tokenizer.model", True),
-    ("./assets/tok.model", "assets/tok.model", True),
-    ("assets/../custom.model", "custom.model", True),
-    ("assets/deep/tok.json", "assets/deep/tok.json", True),
-    ("assets/missing.model", "assets/other.model", False),
-    ("assets", "assets/tokenizer.model", False),  # a directory, not a file
-    ("../outside.model", None, False),
-    ("assets/../../outside.model", None, False),
-    ("ABSOLUTE", None, False),
-    ("", "assets/tokenizer.model", False),
-    (7, "assets/tokenizer.model", False),
+    ("assets/tokenizer.model", "assets/tokenizer.model", "ok"),
+    ("assets/deep/tok.json", "assets/deep/tok.json", "ok"),
+    ("custom.model", "custom.model", "ok"),
+    ("assets/missing.model", "tokenizer.model", "ok"),  # the loader falls back to the root name
+    ("assets/missing.model", "assets/other.model", "incomplete"),
+    ("assets", "assets/tokenizer.model", "incomplete"),  # a directory, not a file
+    ("", "assets/tokenizer.model", "incomplete"),  # unset: only the root names count
+    # Not a relative path in normal form: the loader joins it as written, so ``assets/../x``
+    # needs an ``assets`` dir in the view that a normalised check never looks for.
+    ("assets/../custom.model", "custom.model", "unsupported"),
+    ("./assets/tok.model", "assets/tok.model", "unsupported"),
+    ("assets//tok.model", "assets/tok.model", "unsupported"),
+    ("../outside.model", None, "unsupported"),
+    ("assets/../../outside.model", None, "unsupported"),
+    ("ABSOLUTE", None, "unsupported"),
+    (7, "assets/tokenizer.model", "unsupported"),
 ]
 
 
@@ -2233,19 +2214,22 @@ def _tokenizer_snapshot(tmp_path: Path, kind: str, name, holds: str | None) -> P
 
 @pytest.mark.parametrize("path_kind", ["pinned", "private"])
 @pytest.mark.parametrize("kind", ["small", "nine"])
-@pytest.mark.parametrize(("name", "holds", "accepted"), _TOKENIZER_CELLS)
-def test_a_tokenizer_name_counts_only_as_a_file_inside_the_snapshot(
-    tmp_path, monkeypatch, path_kind, kind, name, holds, accepted
+@pytest.mark.parametrize(("name", "holds", "outcome"), _TOKENIZER_CELLS)
+def test_the_checked_tokenizer_is_the_file_the_loader_opens_through_the_view(
+    tmp_path, monkeypatch, path_kind, kind, name, holds, outcome
 ):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     _stub_split(monkeypatch)
     snap = _tokenizer_snapshot(tmp_path, kind, name, holds)
-    if not accepted:
-        with pytest.raises(ValueError, match="incomplete"):
+    if outcome != "ok":
+        match = "incomplete" if outcome == "incomplete" else "unsupported tokenizer_name"
+        with pytest.raises(ValueError, match=match):
             _build(path_kind, snap, tmp_path)
         return
     view = _build(path_kind, snap, tmp_path)
-    assert (view / os.path.normpath(name)).is_file()  # the loader finds it through the view
+    # The name exactly as the loader joins it (``root / name``), never a normalised path.
+    assert PC.loader_files(PC.read_config(str(snap)), str(snap))[-1] == holds
+    assert (view / holds).is_file()
 
 
 def test_a_voice_table_tokenizer_in_a_directory_the_view_skips_is_refused(tmp_path, monkeypatch):
@@ -2314,12 +2298,27 @@ async def test_a_small_snapshot_with_a_spoofed_voice_table_serves_only_its_defau
 # -- prefetch --check says cached only for a snapshot serve would build a view from ------------
 
 
-# (snapshot shape, applies to kinds)
-_CHECK_SHAPES = ["complete", "no weights", "no tokenizer", "no default voice", "dangling", "cond"]
+_CHECK_SHAPES = [
+    "complete",
+    "no config",
+    "no weights",
+    "no tokenizer",
+    "no default voice",
+    "dangling",
+    "cond",
+    "tokenizer dotdot",
+    "tokenizer fallback",
+]
 
 
 def _shape(snap: Path, kind: str, shape: str) -> None:
-    if shape == "no weights":
+    def name_tokenizer(name: str) -> None:
+        cfg = json.loads((snap / "config.json").read_text())
+        (snap / "config.json").write_text(json.dumps({**cfg, "tokenizer_name": name}))
+
+    if shape == "no config":
+        (snap / "config.json").unlink()
+    elif shape == "no weights":
         (snap / "model.safetensors").unlink()
     elif shape == "no tokenizer":
         _drop(snap, "tokenizers")
@@ -2329,21 +2328,48 @@ def _shape(snap: Path, kind: str, shape: str) -> None:
         (snap / "notes.txt").symlink_to(snap / "gone.txt")
     elif shape == "cond":  # collides with the generated table for 9v only
         (snap / "cond").mkdir()
+    elif shape == "tokenizer dotdot":  # the loader would need an ``assets`` dir in the view
+        _drop(snap, "tokenizers")
+        (snap / "custom.model").write_bytes(b"tok")
+        name_tokenizer("assets/../custom.model")
+    elif shape == "tokenizer fallback":  # a missing named file: the loader takes the root one
+        name_tokenizer("assets/missing.model")
 
 
-def _serve_accepts(snap: Path, tmp_path: Path) -> bool:
+async def _serve_accepts(snap: Path, model: str, monkeypatch) -> bool:
+    """Whether ``start()`` serves ``model`` from ``snap`` through a compat view. Every model
+    here is a small one, so loading it as given (without a view) fails the test outright."""
+
+    def as_given(path):
+        raise AssertionError(f"{model} was loaded as given, without a view")
+
+    monkeypatch.setattr(PH, "_snapshot_download", lambda repo, sha: str(snap))
+    monkeypatch.setattr(PH, "_load_model", as_given)
+    monkeypatch.setattr(PH, "_load_model_compat", lambda path: _VoiceModel())
+    monkeypatch.setattr(PC, "load_voice_vectors", lambda path: list(range(9)))
+    backend = PH.PhononBackend(model=model)
     try:
-        PC.build_pinned_view(str(snap), str(tmp_path / "probe-view"))
-    except (OSError, ValueError):
+        await backend.start()
+    except (OSError, ValueError, RuntimeError):
         return False
-    shutil.rmtree(tmp_path / "probe-view")
+    await backend.close()
     return True
 
 
-@pytest.mark.parametrize("source", ["pinned", "local"])
-@pytest.mark.parametrize("kind", ["small", "nine"])
-@pytest.mark.parametrize("shape", _CHECK_SHAPES)
-def test_prefetch_check_says_cached_only_when_serve_would_build_the_view(
+# A local snapshot without a config is not known to be a small model: serve hands it to
+# mlx-audio as given, and prefetch reports only that its files are there.
+_CHECK_CELLS = [
+    (source, kind, shape)
+    for source in ("pinned", "local")
+    for kind in ("small", "nine")
+    for shape in _CHECK_SHAPES
+    if not (source == "local" and shape == "no config")
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "kind", "shape"), _CHECK_CELLS)
+async def test_prefetch_check_and_serve_give_one_verdict_for_every_snapshot_shape(
     tmp_path, monkeypatch, source, kind, shape
 ):
     from tts_server import prefetch
@@ -2359,17 +2385,18 @@ def test_prefetch_check_says_cached_only_when_serve_would_build_the_view(
     assert prefetch._run_check("phonon", model, events.append) == 0
     summary = events[-1]
     assert summary["event"] == "summary"
-    assert summary["cached"] == _serve_accepts(snap, tmp_path)
     assert not (tmp_path / "xdg").exists()  # the check builds nothing
+    assert summary["cached"] == await _serve_accepts(snap, model, monkeypatch)
 
 
 # -- the mlx-audio loader facts phonon_compat relies on ------------------------------------------
 
 
-def test_the_pocket_tts_loader_facts_still_hold():
+def test_the_pocket_tts_loader_facts_still_hold(tmp_path):
     """Each fact in phonon_compat's loader-facts block, read off the installed mlx-audio. When
     one fails after a pin bump, re-derive the completeness check and the view layout from the
-    new loader, then update the block and this test together."""
+    new loader, then update the block and this test together. Source inspection and config
+    parsing only: no weights are loaded, nothing runs on Metal."""
     import inspect
 
     pytest.importorskip("mlx_audio")
@@ -2387,4 +2414,24 @@ def test_the_pocket_tts_loader_facts_still_hold():
     dirs = ", ".join(f'root / "{d}"' for d in PC.SHADOWING_DIRS)
     assert f"for directory in ({dirs})" in src
     assert f'root / "{PC.DEFAULT_VOICE_FILE}"' in src
-    assert 'voices.setdefault("default", default_voice)' in src
+
+    # The tokenizer the loader opens is the one ``loader_files`` names, joined as written; a
+    # name with ``..`` needs every dir before it, which a normalised check would not see.
+    cfg = _small_cfg()
+    cfg["flow_lm"].update(
+        num_heads=2, num_layers=1, dim_feedforward=512, max_period=10000.0, n_bins=10,
+        lut_dim=8, flow_dim=8, flow_depth=1,
+    )  # fmt: skip
+    view = tmp_path / "view"
+    (view / "assets").mkdir(parents=True)
+    (view / "assets" / "tok.model").write_bytes(b"t")
+    (view / "custom.model").write_bytes(b"t")
+
+    def opened(name: str) -> str:
+        conf = {**PC.rewrite_config({**cfg, "tokenizer_name": name}), "model_path": str(view)}
+        return pocket_config.ModelConfig.from_dict(conf).flow_lm.lookup_table.tokenizer_path
+
+    named = {**cfg, "tokenizer_name": "assets/tok.model"}
+    assert opened("assets/tok.model") == str(view / PC.loader_files(named, str(view))[-1])
+    shutil.rmtree(view / "assets")
+    assert opened("assets/../custom.model") != str(view / "custom.model")

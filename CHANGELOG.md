@@ -17,16 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Phonon `--model phonon-8m` / `phonon-15m` / `phonon-9v`: the small Gradium checkpoints
-  (`gradium/phonon-c39ba90f.50`, `gradium/phonon-e73abf82.50`, `gradium/phonon-hda192pw.15`).
-  They are gated: accept the terms on the model page, and `serve` names the `hf auth login` fix.
-  They are fp only, with the 31M's 45 s chunk ceiling. 8m/15m are CC-BY-NC-4.0 with the
-  `default` voice only. 9v declares no license and has 9 named voices.
-  A loader shim (`tts_server/backends/phonon_compat.py`) loads them on mlx-audio 0.6.11
-  through a compat view. A pinned alias's view is keyed on the pin, the mlx-audio version
-  and a compat format. It is built once and reused. A non-regular `config.json` (a FIFO or
-  a directory) fails `serve` and `prefetch` instead of hanging. Details are in
-  [docs/backends.md](docs/backends.md#phonon-capabilities-and-voice-selection).
+- Phonon `--model phonon-8m` / `phonon-15m` / `phonon-9v`: the small, gated Gradium
+  checkpoints, fp only. 8m/15m are CC-BY-NC-4.0 with the `default` voice only; 9v has
+  9 named voices and declares no license. They load on mlx-audio 0.6.11 through a compat
+  view; see [docs/backends.md](docs/backends.md#phonon-capabilities-and-voice-selection).
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m`, `phonon-15m` and `phonon-9v`; it still
   applies to the `phonon` backend and its `phonon-q8` / `phonon-q4` aliases.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,

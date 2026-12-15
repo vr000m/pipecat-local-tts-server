@@ -108,7 +108,8 @@ jobs:
 
   # macOS / Apple-Silicon smoke: the mlx-audio (Kokoro) wheels are
   # Apple-Silicon-only, so this job verifies — on macos-15 (arm64) — that the
-  # `kokoro` extra RESOLVES and IMPORTS. It deliberately does NOT run pytest:
+  # `kokoro` extra RESOLVES and IMPORTS. It runs NO backend pytest suite (one
+  # exception: the phonon loader-facts tripwire, last step, reads mlx-audio's source):
   #
   #   - The lean-import-invariant tests (test_import_safety / test_kokoro_lazy_import
   #     / test_pcm16_clip) assert mlx_audio is ABSENT from sys.modules. They belong
@@ -160,3 +161,6 @@ jobs:
                 d.DEFAULT_DIA_MODEL, q.DEFAULT_QWEN3_MODEL, f.DEFAULT_FISH_MODEL,
                 ph.DEFAULT_PHONON_MODEL)
           PY
+      - name: Phonon loader-facts tripwire (mlx-audio source + config parsing; no synthesis)
+        # Fails a pin-bump PR whose mlx-audio moved a fact phonon_compat relies on.
+        run: uv run pytest tests/test_phonon_compat.py -k loader_facts
