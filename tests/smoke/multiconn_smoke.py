@@ -92,10 +92,14 @@ async def _send(ws: Any, obj: dict) -> None:
 
 
 def _sentence(target_chars: int) -> str:
-    """A grammatical-ish sentence padded to ~target_chars."""
-    base = "The quick brown fox jumps over the lazy dog "
+    """Text of ~target_chars made of short, punctuated sentences. It must NOT be one
+    unpunctuated run-on: a backend that bounds a single sentence (phonon stops a chunk at
+    ~45 s and fails loudly instead of clipping it) would reject a 1000+ character run-on, and
+    this smoke checks concurrency and the buffer cap, not that guard."""
+    base = "The quick brown fox jumps over the lazy dog. "
     n = max(1, target_chars // len(base) + 1)
-    return (base * n)[:target_chars].strip() + "."
+    text = (base * n)[:target_chars].strip()
+    return text if text.endswith(".") else text + "."
 
 
 def _err_code(res: dict) -> str:

@@ -2,6 +2,10 @@
 
 Draft only; not filed. The maintainer decides whether to open it.
 
+**Update 2026-12-14:** mlx-audio 0.6.11 loads the 31M HEAD config, so the problem below
+no longer reproduces on the repo's pin. The revision pin is kept (the ~45 s chunk ceiling
+was measured on the pinned sha). The text below is the original 0.6.1 report.
+
 ## Problem
 
 `gradium/phonon-31m-en` at HEAD sets
@@ -18,8 +22,8 @@ loader then routes that checkpoint to `pocket_tts`, e.g. by path/name, is unveri
 
 `tts_server/backends/phonon.py` pins the model to revision
 `52433c46975bfa13144c56204c9f4ee1c5b148aa` (config without `model_type`) via
-`snapshot_download(revision=...)` and loads the local path. The pin is repo-wide with
-`mlx-audio==0.6.1`; it moves only in a deliberate bump together with an mlx-audio that
+`snapshot_download(revision=...)` and loads the local path. The repo-wide pin is now
+`mlx-audio==0.6.11` (it was 0.6.1 at the time of this report). The revision pin moves only in a deliberate bump together with an mlx-audio that
 registers `gradium_phonon_tts` (or an alias to `pocket_tts`).
 
 ## Suggested upstream change

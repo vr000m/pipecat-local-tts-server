@@ -1,4 +1,4 @@
-"""Qwen3-TTS backend (mlx-audio 0.4.4) — a Voxtral-derived sub-segment streamer.
+"""Qwen3-TTS backend (verified on mlx-audio 0.4.4) — a Voxtral-derived sub-segment streamer.
 
 Like Voxtral, Qwen3-TTS is a genuine **sub-segment streamer**:
 ``generate(stream=True, streaming_interval=...)`` yields a ``GenerationResult``

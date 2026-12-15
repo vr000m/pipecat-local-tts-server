@@ -139,11 +139,12 @@ The package ships runtime code, not model weights. Weights download on first
 | `dia` | `dia` | no | `mlx-community/Dia-1.6B-fp16` | Apache-2.0 |
 | `qwen3_tts` | `qwen3_tts` | yes | `mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16` | `apache-2.0` model-card tag; no LICENSE file in the repo |
 | `fish_tts` | `fish_tts` | no | `mlx-community/fish-audio-s2-pro` | **Fish Audio Research License; non-commercial, separate commercial agreement required** |
-| `phonon` | `phonon` | yes | `gradium/phonon-31m-en` | Apache-2.0 for 31M weights, tokenizer and voices |
+| `phonon` | `phonon` | yes | `gradium/phonon-31m-en` | Apache-2.0 for the 31M weights, tokenizer and voices; `phonon-8m` / `phonon-15m` are gated and CC-BY-NC-4.0; `phonon-9v` is gated with no declared license |
 
 Kokoro is the default commercial-safe backend. Voxtral TTS and Fish S2 Pro have
-restrictive non-commercial terms. Phonon's supported 31M model is Apache-2.0;
-the gated 40M siblings are CC-BY-NC-4.0 and are not supported here. These are
+restrictive non-commercial terms. Phonon's default 31M model is Apache-2.0;
+the optional `phonon-8m` / `phonon-15m` models are gated and CC-BY-NC-4.0, and `phonon-9v` is
+gated with no declared license. The gated 40M siblings are not supported. These are
 documentation snapshots, not legal advice; re-check upstream terms before use.
 
 The

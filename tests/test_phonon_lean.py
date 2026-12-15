@@ -122,6 +122,7 @@ class Seams:
 
     def __init__(self, tmp_path: Path) -> None:
         self.tmp = tmp_path
+        self.snapshot_root = tmp_path  # the model snapshot stays put when a test moves ``tmp``
         self.snapshot_calls: list[tuple[tuple, dict]] = []
         self.load_calls: list[Any] = []
         self.voice_calls: list[dict] = []  # {id, local_only}
@@ -146,7 +147,7 @@ class Seams:
         self.snapshot_calls.append((args, kwargs))
         if self.snapshot_exc:
             raise self.snapshot_exc
-        d = self.tmp / "snapshot"
+        d = self.snapshot_root / "snapshot"
         d.mkdir(exist_ok=True)
         return str(d)
 
@@ -345,7 +346,7 @@ class _QuantSpy:
 
     def __call__(self, snapshot_path, dest, bits):
         self.calls.append((snapshot_path, dest, bits))
-        Path(dest).mkdir(parents=True)
+        Path(dest).mkdir(parents=True, exist_ok=True)  # as convert() does
         (Path(dest) / "model.safetensors").write_bytes(b"q")
         if self.exc:
             raise self.exc
@@ -434,6 +435,16 @@ async def test_quantize_failure_leaves_no_dir_and_raises(seams, quant, monkeypat
     assert len(seams.load_calls) == 1
 
 
+def _dead_pid() -> int:
+    """The pid of a child that has already been reaped (no live process has it)."""
+    import subprocess
+    import sys
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
 def _plant(root: Path, name: str, age_s: float) -> Path:
     """A dir holding one file, with both mtimes ``age_s`` seconds in the past."""
     d = root / name
@@ -451,8 +462,9 @@ async def test_start_sweeps_only_stale_quantize_temp_dirs(seams, quant, monkeypa
     root = _qroot(tmp_path)
     base = PH._quantized_dir(_MODEL_SHA, 8).name
     day = 24 * 3600.0
-    stale = _plant(root, f".{base}.tmp-111-222", day)
-    fresh = _plant(root, f".{base}.tmp-333-444", 60.0)
+    dead = _dead_pid()
+    stale = _plant(root, f".{base}.tmp-{dead}-222", day)
+    fresh = _plant(root, f".{base}.tmp-{dead}-444", 60.0)
     odd_name = _plant(root, f".{base}.tmp-notapid", day)  # not our naming scheme
     other = _plant(root, "keep-me", day)  # a completed dir, however old
     target = _plant(tmp_path / "elsewhere", "payload", day)
@@ -474,8 +486,9 @@ async def test_start_sweeps_only_stale_quantize_temp_dirs(seams, quant, monkeypa
 def test_sweep_age_boundary_is_ten_minutes(tmp_path):
     assert PH._STALE_TMP_AGE_S == 600.0
     root = tmp_path / "phonon"
-    young = _plant(root, ".k.tmp-1-2", 9 * 60.0)
-    old = _plant(root, ".k.tmp-3-4", 11 * 60.0)
+    dead = _dead_pid()
+    young = _plant(root, f".k.tmp-{dead}-2", 9 * 60.0)
+    old = _plant(root, f".k.tmp-{dead}-4", 11 * 60.0)
     PH._sweep_stale_tmp(root)
     assert young.exists()
     assert not old.exists()
@@ -484,7 +497,7 @@ def test_sweep_age_boundary_is_ten_minutes(tmp_path):
 def test_sweep_survives_missing_parent_and_unreadable_entries(tmp_path, monkeypatch):
     PH._sweep_stale_tmp(tmp_path / "does-not-exist")  # no cache dir yet: no error
     root = tmp_path / "phonon"
-    stale = _plant(root, ".k.tmp-1-2", 24 * 3600.0)
+    stale = _plant(root, f".k.tmp-{_dead_pid()}-2", 24 * 3600.0)
 
     def boom(*_a, **_k):
         raise OSError("denied")
@@ -499,12 +512,13 @@ def test_sweep_skips_an_entry_that_vanishes_mid_scan_and_continues(tmp_path, mon
     (a concurrent convert finishing) raises OSError for that entry only."""
     root = tmp_path / "phonon"
     day = 24 * 3600.0
-    raced = _plant(root, ".a.tmp-1-2", day)
-    other = _plant(root, ".b.tmp-3-4", day)
+    dead = _dead_pid()
+    raced = _plant(root, f".a.tmp-{dead}-2", day)
+    other = _plant(root, f".b.tmp-{dead}-4", day)
     real = PH._newest_mtime
 
     def flaky(path: str) -> float:
-        if path.endswith(".a.tmp-1-2"):
+        if path.endswith(f".a.tmp-{dead}-2"):
             raise FileNotFoundError(path)
         return real(path)
 
@@ -1094,7 +1108,7 @@ def test_resolve_voices_path_preconditions_whole_state_space(
     monkeypatch.setattr(PH, "_download_voice", lambda *_a, **_k: str(path))
     backend = PH.PhononBackend(enabled_voices=["zoey"])
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        got = backend._resolve_voices()
+        got = backend._resolve_voices(None, False)
     assert got == ({"default": None, "zoey": str(path)} if kept else {"default": None})
     skipped = [
         r for r in caplog.records if "zoey" in r.getMessage() and "skipped" in r.getMessage()

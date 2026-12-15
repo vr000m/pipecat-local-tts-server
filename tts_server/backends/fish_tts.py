@@ -1,11 +1,12 @@
-"""fish_tts — Fish Audio S2 Pro backend (mlx-audio 0.4.4, ``fish_qwen3_omni``).
+"""fish_tts — Fish Audio S2 Pro backend (mlx-audio 0.6.11, ``fish_qwen3_omni``).
 
-``fish_tts`` is a **segment-level** backend, like ``dia`` — Fish's ``generate()``
-explicitly raises ``NotImplementedError`` on ``stream=True`` (Phase 0 Q3
-source-confirmed), so this backend drains ``generate(text, stream=False,
-**extras)`` through the same shared ``_stream_util.stream_generate`` bridge
-every other backend uses and advertises **``streaming:false``**. No server-side
-change.
+``fish_tts`` is a **segment-level** backend, like ``dia``. Phase 0 (mlx-audio 0.4.x) found
+that Fish's ``generate()`` raised ``NotImplementedError`` on ``stream=True``. In 0.6.11
+``generate(stream=True)`` yields chunks (``_generate_stream``); only ``batch_generate``
+still raises. This backend has not adopted that path: it drains
+``generate(text, stream=False, **extras)`` through the same shared
+``_stream_util.stream_generate`` bridge every other backend uses and advertises
+**``streaming:false``**. No server-side change.
 
 Phase 0 (2026-08-06, ``mlx-community/fish-audio-s2-pro``) verified:
 
@@ -36,8 +37,8 @@ Phase 0 (2026-08-06, ``mlx-community/fish-audio-s2-pro``) verified:
   per-batch token ceiling EXACTLY. The per-batch ceiling is **NOT** a flat
   ``max_tokens=1024`` — the installed mlx-audio computes
   ``semantic_token_budget = min(max_new_tokens, max(32, text_token_count *
-  12))`` per batch (``fish_speech.py:700-703``), so a SHORT input can truncate
-  well below 1024 tokens too. ``_check_truncation`` below checks the real
+  12))`` per batch (``_iter_codes_for_batch``, ``fish_speech.py:738-742``), so a
+  SHORT input can truncate well below 1024 tokens too. ``_check_truncation`` below checks the real
   formula, not a bare ``>= 1024`` comparison — see ``FishTruncationError``.
 
 Lazy-imports ``mlx_audio`` INSIDE ``start()`` — never at module load (the
@@ -136,12 +137,12 @@ _BRIDGE_MAXSIZE = 8
 #
 # ``_batch_ceiling`` (below) mirrors mlx-audio's PRIVATE per-batch formula —
 # ``semantic_token_budget = min(max_new_tokens, max(32, text_token_count *
-# 12))`` — verbatim from the installed ``fish_speech.py:699-703`` (not a
+# 12))`` — verbatim from the installed ``fish_speech.py:738-742`` (not a
 # public API, not documented, and not covered by mlx-audio's own version
-# guarantees). The real safety net here is the ``mlx-audio==0.6.1`` pin, NOT
+# guarantees). The real safety net here is the ``mlx-audio==0.6.11`` pin, NOT
 # this reimplementation: the pin is what keeps the mirrored formula in sync
 # with the model code actually running. If a future mlx-audio bump changes
-# ``699-703`` and the pin is bumped WITHOUT re-verifying this formula against
+# ``738-742`` and the pin is bumped WITHOUT re-verifying this formula against
 # the new source, the tripwire silently drifts in one of two directions —
 # neither of which fails loudly on its own:
 #   - if the real ceiling grows (upstream raises the multiplier/floor) and
@@ -541,9 +542,10 @@ class FishBackend:
         # Called immediately after ``load()``, before warmup.
         mx.disable_compile()
 
-        # Re-verify the live ``generate()`` signature. Phase 0 pinned
-        # ``mlx-audio==0.6.1``; a future bump that drops one of the advertised
-        # extras would silently break the contract. Warn (do not hard-fail) so
+        # Re-verify the live ``generate()`` signature. Written against
+        # ``mlx-audio==0.4.4`` (Phase 0) and re-verified on each mlx-audio bump (now
+        # 0.6.11). A future bump that drops one of the advertised extras would silently
+        # break the contract. Warn (do not hard-fail) so
         # an upstream signature reshape is actionable rather than fatal at
         # serve time. Shared helper (dia.py uses the same one).
         verify_generate_signature(self._loaded_model, _FISH_EXTRAS, "fish_tts", logger=logger)

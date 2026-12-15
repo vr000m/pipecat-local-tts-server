@@ -17,7 +17,8 @@
 #   PIPECAT_TTS_HOST     loopback host to bind (default: 127.0.0.1)
 #   PIPECAT_TTS_PORT     TCP port to bind (default: 8665 — the tone agent port)
 #   PIPECAT_TTS_MODEL    model id (optional; backend-aware fallback applies when unset;
-#                        phonon also takes the aliases phonon|phonon-q8|phonon-q4)
+#                        phonon also takes the aliases phonon|phonon-q8|phonon-q4|
+#                        phonon-8m|phonon-15m|phonon-9v)
 #   PIPECAT_TTS_AUTH_TOKEN_FILE  path to a file with the bearer token (REQUIRED for a
 #                        non-loopback host — the renderer is fail-closed). This is the
 #                        ONLY supported way to give a launchd agent auth: launchd does
@@ -33,7 +34,9 @@
 #                        the agent's plist EnvironmentVariables so it survives launchd.
 #   PIPECAT_TTS_PHONON_VOICES  comma-separated Phonon catalog slugs (e.g. zoey,juniper);
 #                        baked into the plist (phonon backend only; ignored with a
-#                        warning otherwise). List with: python -m tts_server voices
+#                        warning otherwise; also ignored for phonon-8m / phonon-15m, which
+#                        advertise `default` only, and phonon-9v, which has a fixed nine
+#                        voices). List with: python -m tts_server voices
 #   TTS_WS_PING_INTERVAL / TTS_WS_PING_TIMEOUT  websocket keepalive overrides (seconds);
 #                        baked into the plist EnvironmentVariables so they survive
 #                        launchd. Unset → the server's 120s pong-timeout default applies.

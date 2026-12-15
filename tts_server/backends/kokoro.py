@@ -1,4 +1,4 @@
-"""Kokoro TTS backend (mlx-audio 0.4.4) — the first model backend.
+"""Kokoro TTS backend (verified on mlx-audio 0.4.4) — the first model backend.
 
 Lazy-imports ``mlx_audio`` INSIDE ``start()`` / ``_get_model`` — never at module
 load (the **lean-base invariant**: ``import tts_server.backends.kokoro`` must

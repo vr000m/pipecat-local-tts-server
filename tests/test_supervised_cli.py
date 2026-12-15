@@ -190,6 +190,32 @@ def test_classify_startup_error(exc, code):
     assert supervise.classify_startup_error(exc)[0] == code
 
 
+def test_classify_download_error_keeps_a_wrapper_hint_that_embeds_the_cause():
+    """The gated-repo hint wraps the hub error and quotes it; the app must see the hint."""
+    try:
+        try:
+            raise _HubError("401 Client Error")
+        except _HubError as inner:
+            raise RuntimeError(f"gated: run `hf auth login` ({inner})") from inner
+    except RuntimeError as outer:
+        code, message = supervise.classify_startup_error(outer)
+    assert code == "ModelDownloadError"
+    assert "hf auth login" in message and "401 Client Error" in message
+
+
+def test_classify_download_error_without_an_embedding_wrapper_reports_the_cause():
+    try:
+        try:
+            raise _HubError("404")
+        except _HubError as inner:
+            raise RuntimeError("load failed") from inner
+    except RuntimeError as outer:
+        assert supervise.classify_startup_error(outer) == (
+            "ModelDownloadError",
+            "model download failed: 404",
+        )
+
+
 def test_classify_follows_cause_chain():
     try:
         try:

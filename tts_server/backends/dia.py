@@ -1,4 +1,4 @@
-"""dia multi-speaker DIALOGUE TTS backend (mlx-audio 0.4.4).
+"""dia multi-speaker DIALOGUE TTS backend (mlx-audio 0.6.11).
 
 dia is a **dialogue** model: speakers are addressed purely in-text via ``[S1]``/
 ``[S2]`` tags inside an ordinary ``plain`` payload. It is segment-level (like
@@ -179,10 +179,11 @@ class DiaBackend:
             lambda: load(self._model_id, lazy=False, strict=True),
         )
 
-        # Re-verify the live ``generate()`` signature (R7/R8). Phase 0 pinned
-        # ``mlx-audio==0.6.1``; a future bump that drops ``temperature``/``top_p``
-        # or makes ``voice`` positionally required would silently break the
-        # contract. Warn (do not hard-fail) so an upstream signature reshape is
+        # Re-verify the live ``generate()`` signature (R7/R8). Written against
+        # ``mlx-audio==0.4.4`` (Phase 0) and re-verified on each mlx-audio bump (now
+        # 0.6.11). A future bump that drops ``temperature``/``top_p`` or makes ``voice``
+        # positionally required would silently break the contract. Warn (do not
+        # hard-fail) so an upstream signature reshape is
         # actionable rather than fatal at serve time. Shared helper (fish_tts is
         # the second backend that needs this guard — see its own docstring).
         verify_generate_signature(self._loaded_model, _DIA_EXTRAS, "dia", logger=logger)
@@ -275,7 +276,7 @@ class DiaBackend:
         self._loaded_model = None
 
 
-# mlx-audio 0.6.1's Dia loader pulls its audio codec from a second repo
+# mlx-audio 0.6.11's Dia loader pulls its audio codec from a second repo
 # (``DAC.from_pretrained`` -> ``snapshot_download(allow_patterns=[*.safetensors, *.json])``).
 DIA_CODEC_REPO = "mlx-community/descript-audio-codec-44khz"
 

@@ -234,5 +234,8 @@ def classify_startup_error(exc: BaseException) -> tuple[str, str]:
         if module.startswith(_DOWNLOAD_MODULE_PREFIXES) or isinstance(
             e, (ConnectionError, TimeoutError)
         ):
-            return CODE_MODEL_DOWNLOAD, f"model download failed: {e}"
+            # A wrapper that embeds the cause's text (phonon's gated-repo hint) says more
+            # than the cause alone, so prefer its message.
+            detail = str(exc) if (e is not exc and str(e) and str(e) in str(exc)) else e
+            return CODE_MODEL_DOWNLOAD, f"model download failed: {detail}"
     return CODE_BACKEND_START, message

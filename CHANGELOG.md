@@ -17,11 +17,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phonon `--model phonon-8m` / `phonon-15m` / `phonon-9v`: the small, gated Gradium
+  checkpoints, fp only. 8m/15m are CC-BY-NC-4.0 with the `default` voice only; 9v has
+  9 named voices and declares no license. They load on mlx-audio 0.6.11 through a compat
+  view; see [docs/backends.md](docs/backends.md#phonon-capabilities-and-voice-selection).
+- `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m`, `phonon-15m` and `phonon-9v`; it still
+  applies to the `phonon` backend and its `phonon-q8` / `phonon-q4` aliases.
+- `prefetch` (fetch mode) checks a Phonon compat-view snapshot as `serve` does. A snapshot
+  `serve` would refuse gets a `warning` and `complete{cached: false}`.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 
 ### Changed
 
+- **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Test suite unchanged by the bump alone; live
+  RTF/TTFB A/B on the same machine shows kokoro, pocket_tts, phonon and qwen3_tts no slower
+  (kokoro RTF 0.04 -> 0.03, qwen3_tts RTF 0.55 -> 0.47 and TTFB 0.24 -> 0.21 s). voxtral_tts and fish_tts were
+  measured on 0.6.11 only, against their documented baselines. `dia` is the one
+  regression: ~1.4x slower RTF (2.6-2.8 -> 3.3-4.8) and a slower cold start (13 s -> 37 s);
+  cause not yet diagnosed. The Phonon revision pin is kept (0.6.11 also loads the 31M at HEAD,
+  but the chunk-frame ceiling was measured on the pinned sha).
+- Supervised `error{code: "ModelDownloadError"}` text now prefers a wrapper's message
+  that embeds the underlying hub error over the bare hub error. Codes and event fields are
+  unchanged.
 - README quickstart now works with the installed package without checkout-only scripts.
   Added task-based documentation navigation, a backend comparison, and troubleshooting.
 - Clarified client/server endpoint configuration, response admission versus audio availability,

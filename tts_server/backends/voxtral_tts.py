@@ -1,4 +1,4 @@
-"""Voxtral TTS backend (mlx-audio 0.4.4) — the streaming reference backend (5a).
+"""Voxtral TTS backend (verified on mlx-audio 0.4.4) — the streaming reference backend (5a).
 
 Unlike Kokoro (``streaming:false``, one ``GenerationResult`` per ``\\n+``
 segment), Voxtral is a genuine **sub-segment streamer**: ``generate(stream=True,
