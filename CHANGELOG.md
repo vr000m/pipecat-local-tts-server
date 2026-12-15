@@ -26,38 +26,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A loader shim (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension`
     config, which mlx-audio 0.6.11 cannot load. A leading `~` in `--model` is expanded before
     the compat check.
-  - `prefetch` prebuilds the compat view (no new event; a failure, including mlx-audio not
-    being installed there, is a `warning`, and `serve` builds it instead).
-  - The view lives in `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` under a name that follows
-    the snapshot (`compat-<sha12>-<pathhash8>-...-<identity8>`), so a Hugging Face cache or
-    local snapshot that changed gets a new directory and a running server keeps the old one.
-    Superseded views and the hidden `.compat-*.old-*` dirs a same-path rebuild leaves are never
-    deleted automatically (no age tells whether a running server still reads one): they only
-    pile up when an unpinned local snapshot is edited or mlx-audio / the compat format changes
-    (a `phonon-9v` view is about 25 MB). Remove the `compat-*` and `.compat-*.old-*` dirs under
-    the phonon cache dir by hand, only while no `phonon-8m` / `15m` / `9v` server is running.
-    The name also follows the size and mtime of each linked file, so replacing a local
-    `default-voice.safetensors` in place gets a new view, and the build refuses to publish a
-    view whose snapshot changed after it was named (the name is recomputed and the view
-    rebuilt, up to three times).
-  - A cached view is reused only while it is exactly the view of its snapshot as it is now
-    (entry set, links, rewritten config; for `phonon-9v` also complete generated safetensors
-    whose tensors hold exactly their declared bytes, and a stamp of the source weights and
-    voice ids). A snapshot that changes while a view is built is rebuilt before publishing.
-    All views in a cache dir share one `.compat.lock`.
-  - `phonon-9v` maps voice names with the voice ids recorded in the view when it was built, not
-    the snapshot's current config, so editing the snapshot cannot swap two voices.
-  - A snapshot whose entries collide with the view's generated files, or that keeps a second
-    top-level `*.safetensors` next to the 9v weights, is refused. A `voices/` or `embeddings/`
-    directory in a 9v snapshot is not linked into the view (it would override the generated
-    default voice).
+  - `prefetch` prebuilds the compat view of a pinned alias (no new event; a failure,
+    including mlx-audio not being installed there, is a `warning`, and `serve` builds it
+    instead). An unpinned local snapshot gets nothing from `prefetch`.
+  - A pinned alias's view lives in `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` as
+    `compat-<sha12>-mlxaudio<ver>-f<format>`: the snapshot at a pinned revision never changes,
+    so the view is built once (into an empty temp dir, renamed into place under one shared
+    `.compat.lock`) and reused as is. Nothing deletes, moves or rebuilds a published view; one
+    superseded by a pin bump, an mlx-audio upgrade or a compat-format bump stays until removed
+    by hand (`rm -rf` the old `compat-*` dir while no `phonon-8m` / `15m` / `9v` server runs;
+    a `phonon-9v` view is about 25 MB).
+  - An unpinned local `--model <dir>` of one of these checkpoints gets a private view per
+    `serve` process (`.compat-local.tmp-<pid>-<ns>`), removed on shutdown; a crashed server's
+    view is reclaimed by the stale temp-dir sweep. Editing a linked file in place while a
+    server runs is the operator's responsibility.
+  - `phonon-9v` maps voice names with the voice ids written into the view when its vectors
+    were split, not the snapshot's current config.
+  - A snapshot with a dangling link, entries that collide with the view's generated files, or
+    a second top-level `*.safetensors` next to the 9v weights, is refused. A `voices/` or
+    `embeddings/` directory in a 9v snapshot is not linked into the view (it would override
+    the generated default voice).
   - A compat view, quantized-model or unpinned local model path containing `@`, `[`, `]`, `*`
-    or `?` fails `serve` at start (a cache path warns in `prefetch`), with a message naming
-    `XDG_CACHE_HOME` or the model path (mlx-audio mishandles these paths); a voice file under
-    such a path is skipped with a warning. A reused `phonon-9v` view must also hold the exact
-    float32 `[1, 512, 0]` placeholder voice.
-  - The stale temp-dir sweep keeps a `.compat-*.tmp-*` or quantize build dir whose process is
-    still alive.
+    or `?` fails `serve` at start with a message naming `XDG_CACHE_HOME` or the model path
+    (mlx-audio mishandles these paths). In `prefetch` only the compat-view prebuild degrades
+    to a `warning`; a quantized-model path like that is a fatal `error` event. A voice file
+    whose path contains `@` is skipped with a warning (glob characters are fine there).
+  - The stale temp-dir sweep keeps a `.compat-*.tmp-*` or quantize build dir, or a private
+    view, whose process is still alive or whose newest entry changed within 600 s.
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
   and `phonon-9v` (fixed nine voices); it still applies to the `phonon` backend and its
   `phonon-q8` / `phonon-q4` aliases.
@@ -67,8 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Suite unchanged (807 passed for the bump alone, before the Phonon additions); live
-  RTF/TTFB A/B on the same machine is within ~15% for kokoro, pocket_tts, phonon and qwen3_tts
-  (qwen3_tts is faster: RTF 0.55 -> 0.47, TTFB 0.24 -> 0.21 s). voxtral_tts and fish_tts were
+  RTF/TTFB A/B on the same machine shows kokoro, pocket_tts, phonon and qwen3_tts no slower
+  (kokoro RTF 0.04 -> 0.03, qwen3_tts RTF 0.55 -> 0.47 and TTFB 0.24 -> 0.21 s). voxtral_tts and fish_tts were
   measured on 0.6.11 only, against their documented baselines. `dia` is the one
   regression: ~1.4x slower RTF (2.6-2.8 -> 3.3-4.8) and a slower cold start (13 s -> 37 s);
   cause not yet diagnosed. The Phonon revision pin is kept (0.6.11 also loads the 31M at HEAD,

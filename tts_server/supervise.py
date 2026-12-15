@@ -235,7 +235,7 @@ def classify_startup_error(exc: BaseException) -> tuple[str, str]:
             e, (ConnectionError, TimeoutError)
         ):
             # A wrapper that embeds the cause's text (phonon's gated-repo hint) says more
-            # than the cause alone, so prefer its message; it is never less informative.
+            # than the cause alone, so prefer its message.
             detail = str(exc) if (e is not exc and str(e) and str(e) in str(exc)) else e
             return CODE_MODEL_DOWNLOAD, f"model download failed: {detail}"
     return CODE_BACKEND_START, message
