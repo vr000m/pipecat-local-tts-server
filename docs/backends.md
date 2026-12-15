@@ -106,7 +106,8 @@ Operators are responsible for honouring each model's license.
 > use. The larger `gradium/phonon-40m-*` siblings are **CC-BY-NC-4.0 and gated**
 > (their Hugging Face card metadata as of 2026-10-21, recorded in the Phonon dev plan's
 > Phase 0 findings; re-check the cards before relying on it); they are not supported
-> here (the backend targets the 31M English model only).
+> here. The backend serves the 31M English model plus the gated small checkpoints
+> `phonon-8m`, `phonon-15m` and `phonon-9v` (see Small models below).
 
 > Capability/latency figures in the per-backend sections below were measured on
 > mlx-audio 0.4.4; the pin is now 0.6.11. A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11) showed no

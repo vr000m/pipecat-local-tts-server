@@ -109,7 +109,7 @@ variables. `TTS_WS_*` mirrors the sibling STT client's naming convention.
 | `TTS_WS_DEFAULT_SOCKET` | client | Explicit fallback socket for `status` when nothing else is set. |
 | `PIPECAT_TTS_AUTH_TOKEN` | server | Bearer token the server requires (optional auth). Unset or empty = no auth; a set-but-blank value or one that is not visible ASCII exits 1 at startup. |
 | `PIPECAT_TTS_KOKORO_EXTRA_LANGS` | server | Comma-separated ISO codes (e.g. `ja,zh`) to advertise after installing their extra G2P package. See [Kokoro language support](backends.md#kokoro-language-support-advertised--synthesizable). |
-| `PIPECAT_TTS_PHONON_VOICES` | server | Comma-separated Phonon catalog slugs (e.g. `zoey,juniper`) to advertise + download; `default` is always advertised. Unknown/unfetchable slugs are warned and skipped. Baked into the plist for the `phonon` backend only. |
+| `PIPECAT_TTS_PHONON_VOICES` | server | Comma-separated Phonon catalog slugs (e.g. `zoey,juniper`) to advertise + download; `default` is always advertised. Unknown/unfetchable slugs are warned and skipped. Ignored for `phonon-8m` / `phonon-15m` (`default` only) and `phonon-9v` (fixed 9 voices). Baked into the plist for the `phonon` backend only. |
 | `TTS_WS_PING_INTERVAL` | server | Keepalive ping period in seconds (default `20`). A disable token (`none`/`off`/`disable`/`disabled` or any zero) disables pings. |
 | `TTS_WS_PING_TIMEOUT` | server | Seconds to wait for a pong before closing (default `120`). A disable token (`none`/`off`/`disable`/`disabled` or any zero) disables the timeout (keeps pings, never closes on a slow pong — reintroduces the idle-leak below). |
 | `HF_HOME` / `HF_HUB_CACHE` | server | Standard Hugging Face cache location, honoured by both `serve` and `prefetch` (default `~/.cache/huggingface/hub`). |
@@ -183,7 +183,10 @@ uv run python -m tts_server prefetch --backend phonon --model phonon-q8 --json
 It fetches exactly what `serve` would: the model repo with mlx-audio's file
 patterns, plus dia's DAC codec repo, pocket_tts's predefined voice embeddings,
 and phonon's pinned revision and `PIPECAT_TTS_PHONON_VOICES` files. For the
-`phonon-q8`/`phonon-q4` aliases it also runs the one-time quantization. Weights go
+`phonon-q8`/`phonon-q4` aliases it also runs the one-time quantization. `phonon-8m`,
+`phonon-15m` and `phonon-9v` are gated Hugging Face repos: run `hf auth login` (or set
+`HF_TOKEN`) for an account that accepted their terms first, or prefetch fails with Hugging
+Face's gated-repo error. Weights go
 to the standard Hugging Face cache (`HF_HOME` / `HF_HUB_CACHE`), shared with
 `serve`. `--check` exits 0 whenever the probe ran; the answer is the `cached`
 field. It needs `huggingface_hub`, which every model extra installs.

@@ -1,4 +1,4 @@
-"""Phonon TTS backend (Gradium ``phonon-31m-en`` via mlx-audio 0.6.1's ``pocket_tts``).
+"""Phonon TTS backend (Gradium ``phonon-31m-en`` via mlx-audio 0.6.11's ``pocket_tts``).
 
 Phonon has no mlx-audio module of its own: its checkpoint (``flow_lm`` + ``mimi``
 keys, no ``model_type``) routes to ``mlx_audio.tts.models.pocket_tts``. Like Pocket
@@ -12,7 +12,8 @@ load (the lean-base invariant). Lean tests patch those seams to exercise
 ``start()`` without mlx.
 
 Revision pin: HF HEAD of the model repo sets ``model_type: gradium_phonon_tts``,
-which mlx-audio 0.6.1 cannot load. A repo in ``_REVISION_PINS`` is therefore
+which mlx-audio 0.6.1 could not load (0.6.11 can; the pin stays because the chunk ceiling
+was measured on it). A repo in ``_REVISION_PINS`` is therefore
 fetched with ``snapshot_download(revision=<sha>)`` and loaded from the returned
 local path; there is NO fallback to HEAD (an unreachable pin is a startup error).
 A model with no pin entry (another repo id, or an absolute local snapshot path --
@@ -407,7 +408,7 @@ def _cap_chunk_frames(chunk_fn, ceiling: int, make_error):
 
 
 def _install_chunk_tripwire(model: Any, ceiling: int) -> bool:
-    """Wrap ``model._generate_audio_stream_short_text`` (mlx-audio 0.6.1, pinned; the
+    """Wrap ``model._generate_audio_stream_short_text`` (mlx-audio 0.6.11, pinned; the
     only place a sentence chunk's boundary is visible) with the frame cap. Idempotent.
     Returns False when the method is absent (an mlx-audio change), so the caller can say
     the guard is off."""

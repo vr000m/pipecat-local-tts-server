@@ -53,7 +53,7 @@ from .backend import BackendPrefetch, SupportsPrefetchCheckExtra, SupportsPrefet
 
 logger = logging.getLogger("tts_server.prefetch")
 
-# Mirrors ``mlx_audio.utils.DEFAULT_ALLOW_PATTERNS`` (mlx-audio 0.6.1): exactly
+# Mirrors ``mlx_audio.utils.DEFAULT_ALLOW_PATTERNS`` (mlx-audio 0.6.11, re-verified identical): exactly
 # what ``mlx_audio.tts.utils.load(repo)`` fetches, so prefetch and serve agree.
 DEFAULT_ALLOW_PATTERNS: tuple[str, ...] = (
     "*.json",

@@ -28,7 +28,7 @@ uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.11);
 uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.11); Apache-2.0 weights
 uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.11); apache-2.0 card tag
 uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.11); Fish Audio Research License (non-commercial)
-uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.11); Apache-2.0 31M weights
+uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.11); Apache-2.0 31M weights (default; `phonon-8m`/`15m`/`9v` are gated)
 uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.4.0)
 ```
 
@@ -167,7 +167,7 @@ are validated against the advertised lists (fail-closed); `speed` is clamped to
 ## Layout
 
 - `tts_server/` — protocol, backend abstraction, server, async client, CLI.
-- `tts_server/backends/` — lazy-imported per-model backends (Kokoro first).
+- `tts_server/backends/` — lazy-imported per-model backends (Kokoro first); `phonon_compat.py` is the loader shim for the small Phonon checkpoints (`phonon-8m`/`15m`/`9v`).
 - `examples/` — stdlib oracle (`reference_client.py`) + Pipecat adapter (`pipecat_tts_service.py`).
 - `tests/`, `tests/smoke/` — unit + live smoke tests.
 - `scripts/render_tts_plist.py` — plist renderer for launchd agents (pure `plistlib`, injection-safe, fail-closed auth).
