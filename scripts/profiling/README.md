@@ -611,6 +611,27 @@ its per-audio-second RTF is comparable, and its cold-start warmup is variable
 for the same reason; qwen3_tts cold start roughly doubled (2.4 -> 4.5 s) — a
 single cold sample each, unexplained, watch it if launchd start-up time matters.
 
+## mlx-audio 0.6.1 -> 0.6.11 A/B (2026-12-14)
+
+Same machine, same day, `rtf_benchmark.py` (`--warm 3`; dia `--warm 2 --prepend "[S1] "`), every run
+reported `isolation: clean run`. Median warm RTF / TTFB (s). Full suite: 807 passed on both.
+
+| backend | 0.6.1 | 0.6.11 |
+|---|---|---|
+| kokoro | 0.04 / 0.10 | 0.03 / 0.10 |
+| pocket_tts | 0.09 / 0.04 | 0.08 / 0.04 |
+| phonon (31M) | 0.06 / 0.02 | 0.06 / 0.02 |
+| qwen3_tts | 0.55 / 0.24 | 0.47 / 0.21 |
+| voxtral_tts | not re-run | 0.72-1.34 (noisy; documented 1.1-1.3) |
+| fish_tts | not re-run | 1.8-2.5 (documented 2.0-2.5) |
+| dia | 2.6-2.8, start 13 s | 3.3-4.8, start 37 s |
+
+Absolute numbers on this day were ~1.5-2x slower than the older tables in this file for the fast
+backends on BOTH versions, so compare within this table only. `dia` is the one real regression
+(~1.4x RTF, ~2.7x cold start); generated audio length also differed run to run, so treat the ratio
+as approximate. Cause not diagnosed. The process exits 138 (SIGBUS in sentencepiece's atexit
+teardown) after the suite passes, on 0.6.1 and 0.6.11 alike.
+
 ## phonon (gradium/phonon-31m-en) harness numbers (M4 Max, mlx-audio 0.6.1, 2026-10-22)
 
 Measured with this repo's `rtf_benchmark.py --backend phonon` (in-process) and the

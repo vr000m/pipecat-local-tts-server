@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Suite unchanged (807 passed); live
+  RTF/TTFB A/B on the same machine is unchanged for kokoro, pocket_tts, phonon and qwen3_tts
+  (voxtral_tts and fish_tts re-measured against their documented baselines). `dia` is the one
+  regression: ~1.4x slower RTF (2.6-2.8 -> 3.3-4.8) and a slower cold start (13 s -> 37 s);
+  cause not yet diagnosed. The Phonon revision pin is kept (0.6.11 also loads the 31M at HEAD,
+  but the chunk-frame ceiling was measured on the pinned sha).
 - README quickstart now works with the installed package without checkout-only scripts.
   Added task-based documentation navigation, a backend comparison, and troubleshooting.
 - Clarified client/server endpoint configuration, response admission versus audio availability,

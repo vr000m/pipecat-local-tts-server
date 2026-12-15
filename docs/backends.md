@@ -67,7 +67,7 @@ The base package is the lean client install. From a checkout,
 framework dependency; the adapter itself remains a source file. See
 [Client integration](clients.md#use-the-pipecat-adapter). Model extras are
 Apple-Silicon MLX runtimes; `tone` stays dependency-free for protocol testing.
-Every model extra pins `mlx-audio==0.6.1`. Kokoro also installs `misaki[en]`,
+Every model extra pins `mlx-audio==0.6.11`. Kokoro also installs `misaki[en]`,
 whose G2P stack brings heavier packages such as spaCy, num2words, and Torch;
 Voxtral TTS additionally installs `mistral-common[audio]`. These dependencies
 remain isolated from the lean base by design.
@@ -109,8 +109,9 @@ Operators are responsible for honouring each model's license.
 > here (the backend targets the 31M English model only).
 
 > Capability/latency figures in the per-backend sections below were measured on
-> mlx-audio 0.4.4; the pin is now 0.6.1 and an A/B re-run showed no steady-state
-> TTFB/RTF change (see the [profiling results](../scripts/profiling/README.md)).
+> mlx-audio 0.4.4; the pin is now 0.6.11. A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11) showed no
+> steady-state TTFB/RTF change except `dia`, ~1.4x slower RTF on 0.6.11 (see the
+> [profiling results](../scripts/profiling/README.md)).
 
 ## Kokoro capabilities (as shipped)
 
