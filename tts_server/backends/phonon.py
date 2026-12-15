@@ -355,9 +355,11 @@ def _compat_dir_for(snapshot: str, sha: str | None) -> str:
         else "local-" + hashlib.sha256(os.path.realpath(snapshot).encode("utf-8")).hexdigest()[:16]
     )
     key = f"compat-{ident}-mlxaudio{_mlx_audio_version()}-f{phonon_compat.COMPAT_FORMAT}"
-    return phonon_compat.build_compat_dir(
-        snapshot, str(_cache_root() / "pipecat-tts-server" / "phonon" / key)
-    )
+    dest = _cache_root() / "pipecat-tts-server" / "phonon" / key
+    # A build killed mid-way (kill -9, launchd restarting a slow first start) strands
+    # ``.<key>.tmp-<pid>-<tid>``; age out those siblings as ``_ensure_quantized`` does.
+    _sweep_stale_tmp(dest.parent)
+    return phonon_compat.build_compat_dir(snapshot, str(dest))
 
 
 def _download_voice(
@@ -872,15 +874,42 @@ def prefetch_specs(model: str | None) -> list:
     return specs
 
 
+def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
+    """Build the compat view of a pinned small checkpoint (``phonon-8m``/``15m``/``9v``)
+    now, so the first ``serve`` does not pay for it (``phonon-9v`` imports mlx to split
+    its weights). Silent by design: the ``prefetch`` event contract has no event for it.
+    A failure (e.g. mlx missing in this env) is a ``warning`` event, never fatal: the
+    first ``serve`` builds the view itself."""
+    from .. import prefetch
+
+    try:
+        snapshot = prefetch.cached_snapshot(
+            prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
+        )
+        if not phonon_compat.compat_dir(snapshot):
+            return
+        _compat_dir_for(snapshot, sha)
+    except Exception as exc:  # noqa: BLE001 - best effort; serve rebuilds it
+        message = f"phonon compat view for {repo} was not prebuilt (serve will build it): {exc}"
+        logger.warning("prefetch: %s", message)
+        if emit is not None:
+            emit({"event": "warning", "repo": repo, "message": message})
+
+
 def prefetch_finalize(model: str | None, emit) -> None:
     """For the ``phonon-q8``/``phonon-q4`` aliases, build the quantized cache now so
-    the first ``serve`` does not pay for the one-time conversion (imports mlx)."""
+    the first ``serve`` does not pay for the one-time conversion (imports mlx). A pinned
+    small checkpoint gets its compat view built instead (``_prefetch_compat_view``)."""
     from .. import prefetch
 
     pin, bits = _resolve_pin(model or DEFAULT_PHONON_MODEL)
-    if pin is None or bits is None:
+    if pin is None:
         return
     repo, sha = pin
+    if bits is None:
+        if repo in _SMALL_REPOS:
+            _prefetch_compat_view(repo, sha, emit)
+        return
     if emit is not None:
         emit({"event": "convert", "repo": repo, "bits": bits, "state": "start", "path": None})
     snapshot = prefetch.cached_snapshot(

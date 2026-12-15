@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -347,6 +348,75 @@ def test_prefetch_small_model_fetches_only_the_pinned_snapshot(monkeypatch):
     assert spec.repo_id == PH.PHONON_8M_MODEL
     assert spec.revision == PH._REVISION_PINS[PH.PHONON_8M_MODEL]
     assert PH.prefetch_check_extra("phonon-8m") == {}
+
+
+def _prefetch_snapshot(tmp_path, monkeypatch):
+    """A cached small snapshot for ``prefetch_finalize`` and an isolated cache root."""
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(_small_cfg()))
+    (snap / "model.safetensors").write_bytes(b"w")
+    (snap / "default-voice.safetensors").write_bytes(b"v")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr("tts_server.prefetch.cached_snapshot", lambda spec: str(snap))
+    return snap
+
+
+def test_prefetch_finalize_prebuilds_the_compat_view_silently(tmp_path, monkeypatch):
+    snap = _prefetch_snapshot(tmp_path, monkeypatch)
+    events: list[dict] = []
+    PH.prefetch_finalize("phonon-8m", events.append)
+    assert events == []  # the prefetch event contract has no event for this step
+    sha = PH._REVISION_PINS[PH.PHONON_8M_MODEL][1]
+    built = Path(PH._compat_dir_for(str(snap), sha))
+    assert (built / "config.json").is_file()
+    assert os.path.realpath(built / "model.safetensors") == os.path.realpath(
+        snap / "model.safetensors"
+    )
+
+
+def test_prefetch_finalize_build_failure_is_a_warning_not_an_error(tmp_path, monkeypatch):
+    _prefetch_snapshot(tmp_path, monkeypatch)
+
+    def boom(snapshot, sha):
+        raise ModuleNotFoundError("No module named 'mlx'")
+
+    monkeypatch.setattr(PH, "_compat_dir_for", boom)
+    events: list[dict] = []
+    PH.prefetch_finalize("phonon-9v", events.append)  # must not raise
+    (event,) = events
+    assert event["event"] == "warning"
+    assert event["repo"] == PH.PHONON_9V_MODEL
+    assert "serve will build it" in event["message"] and "mlx" in event["message"]
+    PH.prefetch_finalize("phonon-9v", None)  # no emitter: still no raise
+
+
+def test_prefetch_finalize_leaves_non_small_models_alone(tmp_path, monkeypatch):
+    def not_called(spec):
+        raise AssertionError("cached_snapshot must not be touched for the 31M model")
+
+    monkeypatch.setattr("tts_server.prefetch.cached_snapshot", not_called)
+    events: list[dict] = []
+    PH.prefetch_finalize(None, events.append)  # default 31M pin
+    PH.prefetch_finalize("/some/local/snapshot", events.append)  # no pin
+    assert events == []
+
+
+def test_compat_dir_for_sweeps_stale_temp_dirs_only(tmp_path, monkeypatch):
+    snap = _prefetch_snapshot(tmp_path, monkeypatch)
+    parent = tmp_path / "xdg" / "pipecat-tts-server" / "phonon"
+    parent.mkdir(parents=True)
+    stale = parent / ".compat-abc-mlxaudio0-f1.tmp-1-2"
+    fresh = parent / ".compat-def-mlxaudio0-f1.tmp-3-4"
+    for d in (stale, fresh):
+        d.mkdir()
+        (d / "x").write_text("x")
+    old = time.time() - PH._STALE_TMP_AGE_S - 60
+    os.utime(stale / "x", (old, old))
+    os.utime(stale, (old, old))
+    PH._compat_dir_for(str(snap), PH._REVISION_PINS[PH.PHONON_8M_MODEL][1])
+    assert not stale.exists()
+    assert fresh.exists()
 
 
 # --- gated repo hint ----------------------------------------------------------------------

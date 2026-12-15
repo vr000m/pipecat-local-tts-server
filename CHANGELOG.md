@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sterling, russell, toby, harper, tilly, marlowe, brooklyn, freya). A loader shim
   (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension` config, which
   mlx-audio 0.6.11 cannot load; a gated-repo failure in `serve` now names the fix (`hf auth login`).
+  `prefetch` prebuilds their compat view (emits no new event; a failure is a `warning`, and
+  `serve` builds it instead), and stale `.compat-*.tmp-*` build dirs are swept.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 
