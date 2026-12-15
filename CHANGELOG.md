@@ -19,24 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Phonon `--model phonon-8m` / `phonon-15m` / `phonon-9v`: the small Gradium checkpoints
   (`gradium/phonon-c39ba90f.50`, `gradium/phonon-e73abf82.50`, `gradium/phonon-hda192pw.15`).
-  Gated, fp only, same 45 s chunk ceiling as the 31M. 8m/15m are CC-BY-NC-4.0 with the
-  `default` voice only; 9v declares no license and advertises 9 named voices (reuben,
-  sterling, russell, toby, harper, tilly, marlowe, brooklyn, freya). A gated-repo failure in
-  `serve` now names the fix (`hf auth login`). Details are in
+  They are gated: accept the terms on the model page, and `serve` names the `hf auth login` fix.
+  They are fp only, with the 31M's 45 s chunk ceiling. 8m/15m are CC-BY-NC-4.0 with the
+  `default` voice only. 9v declares no license and has 9 named voices.
+  A loader shim (`tts_server/backends/phonon_compat.py`) loads them on mlx-audio 0.6.11
+  through a compat view. A pinned alias's view is keyed on the pin, the mlx-audio version
+  and a compat format. It is built once and reused. A non-regular `config.json` (a FIFO or
+  a directory) fails `serve` and `prefetch` instead of hanging. Details are in
   [docs/backends.md](docs/backends.md#phonon-capabilities-and-voice-selection).
-  - A loader shim (`tts_server/backends/phonon_compat.py`) loads them on mlx-audio 0.6.11. It
-    handles the 8m/15m `mimi.decoder_dimension` config and the 9v `voice_name` lookup
-    conditioner. The 9v Mimi config stays flat. A leading `~` in `--model` is expanded first.
-  - A pinned alias builds its compat view once, under
-    `$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha12>-mlxaudio<ver>-f<format>`. A pin
-    bump, an mlx-audio upgrade or a compat-format bump gets a new view. The old one stays until
-    you remove it by hand. A partial snapshot (Hugging Face can return one offline) fails the
-    start instead of caching a broken view.
-  - `prefetch` prebuilds that view. A failure is a `warning`, and `serve` builds it instead.
-  - An unpinned local `--model <dir>` gets a private view per `serve` process, removed on
-    shutdown.
-  - A model, quantized-model or compat-view path containing `@`, `[`, `]`, `*` or `?` fails
-    `serve` at start, naming `XDG_CACHE_HOME` or the model path.
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m`, `phonon-15m` and `phonon-9v`; it still
   applies to the `phonon` backend and its `phonon-q8` / `phonon-q4` aliases.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
@@ -52,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cause not yet diagnosed. The Phonon revision pin is kept (0.6.11 also loads the 31M at HEAD,
   but the chunk-frame ceiling was measured on the pinned sha).
 - Supervised `error{code: "ModelDownloadError"}` text now prefers a wrapper's message
-  that embeds the underlying hub error (the gated-repo `hf auth login` hint) over the bare hub
-  error. Codes and event fields are unchanged.
+  that embeds the underlying hub error over the bare hub error. Codes and event fields are
+  unchanged.
 - README quickstart now works with the installed package without checkout-only scripts.
   Added task-based documentation navigation, a backend comparison, and troubleshooting.
 - Clarified client/server endpoint configuration, response admission versus audio availability,

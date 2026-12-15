@@ -41,7 +41,9 @@ client = ["websockets>=13.0"]
 # (0.3.0 -> 0.4.4 added streaming-chunk fields, voxtral_tts and changed
 # pocket_tts kwargs). An unpinned bump can silently break facts verified via
 # scripts/verify_mlx_tts_api.py — re-run that script, the live smokes and
-# scripts/profiling/rtf_benchmark.py before moving the pin. The 0.4.4 -> 0.6.1 bump was
+# scripts/profiling/rtf_benchmark.py before moving the pin. Also check the pocket_tts loader
+# facts block in tts_server/backends/phonon_compat.py: its tripwire test
+# (test_the_pocket_tts_loader_facts_still_hold) must pass on the new version. The 0.4.4 -> 0.6.1 bump was
 # verified that way on 2026-10-21 (0.6.1 also moves mlx to 0.32.4). The 0.6.1 -> 0.6.11 bump
 # was verified on 2026-12-14: tests green, and the RTF/TTFB A/B showed only dia slower among
 # the backends re-measured on both versions (voxtral_tts and fish_tts were measured on 0.6.11

@@ -18,7 +18,7 @@ mlx-audio on disk:
 
 The 9-voice checkpoint (``phonon-9v``) has a ``voice_name`` lookup conditioner that
 mlx-audio does not implement. It is a constant vector added to the conditioning, so the
-compat dir drops those tensors from the weights (``build_compat_dir``), precomputes one
+view drops those tensors from the weights (``build_pinned_view``), precomputes one
 vector per voice (``embed.weight[i] @ output_proj.weight.T``) into
 ``cond/voice_conditioning.safetensors``, and the backend adds the chosen voice's vector
 to the model's cached conditioning before each utterance (``load_voice_vectors``).
@@ -30,11 +30,11 @@ move, the patched load fails (strict weight load), never silently mis-loads.
 
 THREAT MODEL. (a) A pinned alias's view is immutable by construction: the Hugging Face
 snapshot at a revision sha never changes, so the view is a pure function of (pin sha, mlx-audio
-version, ``COMPAT_FORMAT``) and is named after exactly that (``phonon._compat_dest``). It is
+version, ``COMPAT_FORMAT``) and is named after exactly that (``phonon._pinned_view_dest``). It is
 built once, into an empty temp dir, and published by one atomic rename under ``.compat.lock``;
 the build first refuses a snapshot missing a file the loader needs (a partial download) and
 flushes the view to disk, so a directory at that name is complete and is reused as is
-(``build_compat_dir``). (b) An
+(``build_pinned_view``). (b) An
 unpinned local ``--model <dir>`` may be edited at any time, so its view is never cached: each
 process builds a PRIVATE view (``private_view_path`` / ``build_private_view``), uses it for its
 lifetime and removes it on shutdown. (c) Nothing ever deletes or renames a published view: a
@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fnmatch
 import json
 import os
 import re
@@ -73,13 +74,14 @@ from typing import Any
 __all__ = [
     "COMPAT_FORMAT",
     "TMP_NAME_RE",
-    "build_compat_dir",
+    "build_pinned_view",
     "build_private_view",
-    "fsync_path",
+    "check_snapshot",
     "load_voice_vectors",
     "loader_patches",
     "private_view_path",
     "snapshot_needs_compat",
+    "sync_parent",
     "sync_tree",
     "tmp_sibling",
     "view_voice_ids",
@@ -91,7 +93,7 @@ _PATCH_LOCK = threading.Lock()
 _MIMI_PASSTHROUGH = ("sample_rate", "channels", "frame_rate", "gelu")
 
 # Bump whenever what the build writes, or how a view is named, changes: it is part of a pinned
-# view's name (``phonon._compat_dest``), so a view built by older code is never looked up.
+# view's name (``phonon._pinned_view_dest``), so a view built by older code is never looked up.
 COMPAT_FORMAT = 3
 
 VOICE_CONDITIONER = "voice_name"
@@ -102,8 +104,22 @@ VOICE_IDS_FILE = os.path.join("cond", "voice_ids.json")
 _LOCK_FILE = ".compat.lock"
 _DEFAULT_WEIGHTS_NAME = "model.safetensors"
 CONFIG_FILE = "config.json"
-DEFAULT_VOICE_FILE = "default-voice.safetensors"
 _COND_DIR = os.path.dirname(VOICE_VECTORS_FILE)
+
+# --- mlx-audio 0.6.11 ``pocket_tts`` loader facts ----------------------------------------------
+# What the completeness check (``_require_loader_files``) and the view layout
+# (``_snapshot_links``) assume about the loader. Re-check them on every mlx-audio pin bump:
+# ``test_the_pocket_tts_loader_facts_still_hold`` (tests/test_phonon_compat.py) reads each one
+# off the installed source and fails when it moves.
+# Weights: ``mlx_audio.utils.load_weights`` merges every top-level match of this glob.
+WEIGHTS_GLOB = "*.safetensors"
+# Tokenizer: ``ModelConfig.from_dict`` tries the config's ``tokenizer_name`` (joined to the
+# model dir), then these, in this order.
+TOKENIZER_NAMES = ("tokenizer.model", "tokenizer.json")
+# Voices: ``Model._resolve_audio_prompt`` collects the ``*.safetensors`` in these dirs first and
+# only then adds ``DEFAULT_VOICE_FILE`` as ``default`` (``setdefault``: a dir entry wins).
+SHADOWING_DIRS = ("voices", "embeddings")
+DEFAULT_VOICE_FILE = "default-voice.safetensors"
 _VOICE_KEY_PREFIX = f"flow_lm.condition_provider.conditioners.{VOICE_CONDITIONER}."
 
 
@@ -173,11 +189,15 @@ def rewrite_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def read_config(snapshot: str) -> dict[str, Any]:
-    """The parsed ``config.json`` of ``snapshot``. It is opened non-blocking and checked with
-    ``fstat`` before it is read, so a FIFO there cannot hang the caller. ``OSError`` if it
-    cannot be opened (e.g. absent), ``ValueError`` if it is not a regular file,
+    """The parsed ``config.json`` of ``snapshot`` (``_read_regular_json``)."""
+    return _read_regular_json(os.path.join(snapshot, CONFIG_FILE))
+
+
+def _read_regular_json(path: str) -> Any:
+    """The parsed JSON file at ``path``. It is opened non-blocking and checked with ``fstat``
+    before it is read, so a FIFO there cannot hang the caller. ``OSError`` if it cannot be
+    opened (e.g. absent), ``ValueError`` if it is not a regular file,
     ``json.JSONDecodeError`` / ``UnicodeDecodeError`` if it is not UTF-8 JSON."""
-    path = os.path.join(snapshot, CONFIG_FILE)
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -210,7 +230,7 @@ def _norm(name: str) -> str:
 
 def weights_name(cfg: dict[str, Any]) -> str:
     """The ``weights_name`` a voice-table config names, validated. It is used as a read
-    path under the snapshot and a write path under the compat dir, and the config comes from
+    path under the snapshot and a write path under the view, and the config comes from
     a downloaded repo, so only a plain ``*.safetensors`` basename is accepted. It must not
     collide (case / Unicode-normalisation-insensitively) with a file the build writes itself
     (``default-voice.safetensors``, ``config.json``, ``cond``). A SNAPSHOT entry that differs
@@ -245,10 +265,6 @@ def _generated_names(cfg: dict[str, Any]) -> tuple[frozenset[str], frozenset[str
     return written, frozenset({CONFIG_FILE, weights, DEFAULT_VOICE_FILE})
 
 
-# Snapshot directories mlx-audio searches for voices before ``default-voice.safetensors``.
-_SHADOWING_DIRS = frozenset({"voices", "embeddings"})
-
-
 def _snapshot_links(cfg: dict[str, Any], snapshot: str) -> list[str]:
     """The snapshot entries a view of ``snapshot`` symlinks (everything but the names the build
     writes itself and, for a voice-table model, the directories below).
@@ -272,7 +288,7 @@ def _snapshot_links(cfg: dict[str, Any], snapshot: str) -> list[str]:
     for entry in os.listdir(snapshot):
         if entry in sources:
             continue
-        if voice_table and _norm(entry) in _SHADOWING_DIRS:
+        if voice_table and _norm(entry) in SHADOWING_DIRS:
             continue
         if entry in written or _norm(entry) in keys:
             raise ValueError(
@@ -290,12 +306,14 @@ def _snapshot_links(cfg: dict[str, Any], snapshot: str) -> list[str]:
 
 def view_voice_ids(compat_path: str) -> list[str] | None:
     """The ordered voice ids the view's vectors were split for, as written at build time, or
-    ``None`` for a view with no voice table. ``ValueError`` for a malformed record."""
-    try:
-        with open(os.path.join(compat_path, VOICE_IDS_FILE), encoding="utf-8") as fh:
-            ids = json.load(fh)
-    except FileNotFoundError:
+    ``None`` for a view with no voice table. Only a build that splits a voice table writes a
+    real ``cond`` directory into the view; any other view's ``cond`` (if any) is a link to the
+    snapshot's own entry, which is never read. ``ValueError`` for a malformed record."""
+    cond = os.path.join(compat_path, _COND_DIR)
+    if os.path.islink(cond) or not os.path.isdir(cond):
         return None
+    try:
+        ids = _read_regular_json(os.path.join(compat_path, VOICE_IDS_FILE))
     except (OSError, ValueError) as exc:
         raise ValueError(f"unreadable voice record in {compat_path}: {exc}") from exc
     if not isinstance(ids, list) or not ids or not all(isinstance(v, str) for v in ids):
@@ -334,31 +352,51 @@ def tmp_sibling(final: Path) -> Path:
     return final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
 
 
-_TOKENIZER_NAMES = ("tokenizer.json", "tokenizer.model")
+def _confined(name: Any) -> str | None:
+    """``name`` normalised, if it is a relative path that stays inside the dir it is joined to
+    (no absolute path, no ``..`` escape, no NUL), else ``None``. Lexical on purpose: a Hugging
+    Face snapshot's files are links into ``../../blobs``, so a resolved path always leaves it."""
+    if not isinstance(name, str) or not name or "\0" in name or os.path.isabs(name):
+        return None
+    norm = os.path.normpath(name)
+    if norm == os.curdir or norm == os.pardir or norm.startswith(os.pardir + os.sep):
+        return None
+    return norm
 
 
 def _require_loader_files(cfg: dict[str, Any], snapshot: str) -> None:
     """``ValueError`` unless ``snapshot`` holds every file mlx-audio 0.6.11's ``pocket_tts``
     loader reads from the view: the weights (the ``weights_name`` file a voice-table build
-    splits, else any top-level ``*.safetensors`` besides the default voice, which is what the
-    loader globs), a tokenizer (``tokenizer_name``, ``tokenizer.json`` or ``tokenizer.model``;
-    with none it resolves a relative path and fails) and, for a model without a voice table,
-    ``default-voice.safetensors`` (the only voice it has; without it mlx-audio falls back to a
-    foreign voice). huggingface_hub returns a PARTIAL snapshot offline when it has no cached
-    tree listing; a pinned view built from one would be published and reused for good."""
+    splits, else any top-level ``WEIGHTS_GLOB`` match besides the default voice), a tokenizer
+    (the config's ``tokenizer_name`` if it is a confined relative path, else one of
+    ``TOKENIZER_NAMES``; with none the loader resolves a relative path and fails) and, for a
+    model without a voice table, ``default-voice.safetensors`` (the only voice it has; without
+    it mlx-audio falls back to a foreign voice). huggingface_hub returns a PARTIAL snapshot
+    offline when it has no cached tree listing; a pinned view built from one would be published
+    and reused for good."""
     entries = {e for e in os.listdir(snapshot) if os.path.isfile(os.path.join(snapshot, e))}
     missing: list[str] = []
-    if voice_ids(cfg) is not None:
+    voice_table = voice_ids(cfg) is not None
+    if voice_table:
         if (weights := weights_name(cfg)) not in entries:
             missing.append(weights)
     else:
-        if not any(e.endswith(".safetensors") and e != DEFAULT_VOICE_FILE for e in entries):
-            missing.append("a *.safetensors weights file")
+        if not any(
+            fnmatch.fnmatchcase(e, WEIGHTS_GLOB)
+            and not e.startswith(".")
+            and e != DEFAULT_VOICE_FILE
+            for e in entries
+        ):
+            missing.append(f"a {WEIGHTS_GLOB} weights file")
         if DEFAULT_VOICE_FILE not in entries:
             missing.append(DEFAULT_VOICE_FILE)
-    tokenizers = [cfg.get("tokenizer_name"), *_TOKENIZER_NAMES]
-    if not any(isinstance(t, str) and t in entries for t in tokenizers):
-        missing.append("a tokenizer (" + " / ".join(_TOKENIZER_NAMES) + ")")
+    tokenizers = [t for t in (_confined(cfg.get("tokenizer_name")), *TOKENIZER_NAMES) if t]
+    # A voice-table view does not link these dirs (``_snapshot_links``): a tokenizer in one is
+    # not in the view.
+    if voice_table:
+        tokenizers = [t for t in tokenizers if _norm(t.split(os.sep)[0]) not in SHADOWING_DIRS]
+    if not any(os.path.isfile(os.path.join(snapshot, t)) for t in tokenizers):
+        missing.append("a tokenizer (tokenizer_name / " + " / ".join(TOKENIZER_NAMES) + ")")
     if missing:
         raise ValueError(
             f"snapshot {snapshot} is incomplete (missing {', '.join(missing)}); it may be a "
@@ -366,23 +404,44 @@ def _require_loader_files(cfg: dict[str, Any], snapshot: str) -> None:
         )
 
 
-def fsync_path(path: str | Path) -> None:
-    """Best-effort flush of the file or directory ``path`` to stable storage: ``F_FULLFSYNC``
-    where the platform has it (on macOS a plain ``fsync`` stops at the drive's cache), else
-    ``fsync``. A filesystem that rejects both is left as is (the build does not fail)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return
-    try:
-        import fcntl
+# Errnos that mean "this filesystem / file kind cannot flush", not "the data did not reach the
+# disk": only these are ignored by ``fsync_path``.
+_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
 
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-    except (ImportError, AttributeError, OSError):
-        with contextlib.suppress(OSError):
+
+def fsync_path(path: str | Path) -> None:
+    """Flush the file or directory ``path`` to stable storage: ``F_FULLFSYNC`` where the
+    platform has it (on macOS a plain ``fsync`` stops at the drive's cache), else ``fsync``.
+    A flush the filesystem does not support (``_FSYNC_UNSUPPORTED``) is skipped; any other
+    ``OSError`` (``EIO``, ``ENOSPC``, a failed open) propagates, so a build fails instead of
+    publishing data that may not be on disk."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        try:
+            import fcntl
+
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except (ImportError, AttributeError):
+            pass
+        except OSError as exc:
+            if exc.errno not in _FSYNC_UNSUPPORTED:
+                raise
+        try:
             os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in _FSYNC_UNSUPPORTED:
+                raise
     finally:
         os.close(fd)
+
+
+def sync_parent(final: Path) -> None:
+    """Flush the dir entry of ``final`` after its rename, best effort. Not fatal: ``final`` is
+    already published and complete, and failing the start would not unpublish it; if the name
+    is lost to a power loss, the next start just builds it again."""
+    with contextlib.suppress(OSError):
+        fsync_path(final.parent)
 
 
 def sync_tree(root: Path) -> None:
@@ -397,17 +456,31 @@ def sync_tree(root: Path) -> None:
         fsync_path(dirpath)
 
 
-def _build_into(tmp: Path, snapshot: str) -> None:
-    """Fill the empty dir ``tmp`` with the view. Every file the build writes goes in FIRST,
-    with nothing from the snapshot present yet, so a write can never follow a snapshot
-    symlink; only then are the snapshot entries linked (never overwriting)."""
+def _checked_snapshot(snapshot: str) -> tuple[dict[str, Any], dict[str, str]]:
+    """``(config, {entry: link target})`` of a snapshot a view can be built from, after every
+    refusal the build makes before it writes anything: a colliding entry, an incomplete
+    snapshot (``_require_loader_files``), a dangling link. Reads only the config and the dir."""
     cfg = read_config(snapshot)
-    names = _snapshot_links(cfg, snapshot)  # refuses a colliding entry before any write
+    names = _snapshot_links(cfg, snapshot)
     _require_loader_files(cfg, snapshot)
     targets = {name: os.path.realpath(os.path.join(snapshot, name)) for name in names}
     for name, target in targets.items():
         if not os.path.exists(target):
             raise ValueError(f"snapshot entry {name!r} is a dangling link ({target})")
+    return cfg, targets
+
+
+def check_snapshot(snapshot: str) -> None:
+    """Raise (``ValueError`` / ``OSError``) exactly when a build would refuse ``snapshot``
+    before writing anything. Offline and cheap, builds nothing: for ``prefetch --check``."""
+    _checked_snapshot(snapshot)
+
+
+def _build_into(tmp: Path, snapshot: str) -> None:
+    """Fill the empty dir ``tmp`` with the view. Every file the build writes goes in FIRST,
+    with nothing from the snapshot present yet, so a write can never follow a snapshot
+    symlink; only then are the snapshot entries linked (never overwriting)."""
+    cfg, targets = _checked_snapshot(snapshot)  # refuses a bad snapshot before any write
     voices = voice_ids(cfg)
     if voices:
         weights = weights_name(cfg)
@@ -426,7 +499,7 @@ def _build_into(tmp: Path, snapshot: str) -> None:
             ) from exc
 
 
-def build_compat_dir(snapshot: str, dest: str) -> str:
+def build_pinned_view(snapshot: str, dest: str) -> str:
     """The view of the PINNED (immutable) ``snapshot`` at ``dest``: every snapshot entry
     symlinked except ``config.json`` (the rewritten one) and, for a voice-table model, the files
     the build generates. ``dest`` only ever appears by an atomic rename of a complete temp view,
@@ -454,7 +527,7 @@ def build_compat_dir(snapshot: str, dest: str) -> str:
                 # Only a finished view already at ``dest`` counts as a lost race.
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not final.is_dir():
                     raise
-            fsync_path(final.parent)
+            sync_parent(final)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return str(final)

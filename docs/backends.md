@@ -265,7 +265,11 @@ pinned like the 31M and fp only. Things to know:
     the compat format: it is built once, into an empty temp dir, and renamed into place under
     one lock file per cache dir (`.compat.lock`, kept). The build refuses a partial snapshot
     (no weights, no tokenizer, or for 8m / 15m no `default-voice.safetensors`), as Hugging Face
-    can return one offline. It flushes the view to disk before the rename. A directory at that
+    can return one offline. A tokenizer counts if it is `tokenizer.model`, `tokenizer.json` or
+    the config's `tokenizer_name`, a relative path to a file inside the snapshot.
+    `prefetch --check` runs the same test and reports such a snapshot as not cached. The build
+    flushes the view to disk before the rename. A flush I/O error (`EIO`, `ENOSPC`) fails the
+    build; only a filesystem that cannot flush at all is let through. A directory at that
     name is therefore complete and is reused as is; a failed or interrupted build publishes
     nothing. Nothing ever
     deletes, moves or rebuilds a published view (a running server re-reads
@@ -280,7 +284,7 @@ pinned like the 31M and fp only. Things to know:
   - **An unpinned local `--model <dir>`** holding one of these checkpoints (a leading `~` is
     expanded first, as mlx-audio does) may be edited at any time, so its view is never cached:
     each `serve` process builds a private view in a hidden `.compat-local.tmp-<pid>-<ns>` dir,
-    uses it while it runs and removes it on shutdown (or at exit). `prefetch` builds nothing
+    uses it while it runs and removes it on shutdown, at exit, or when its start fails. `prefetch` builds nothing
     for it. Editing a linked file in place while a server runs is the operator's
     responsibility: the server reads the edited file.
   - **Build safety.** The build writes all of its own files into the empty dir before linking
@@ -295,7 +299,9 @@ pinned like the 31M and fp only. Things to know:
     `embeddings/` directories (any case) are not linked: mlx-audio looks a `default` voice up
     there before the generated `default-voice.safetensors`, so one would replace the empty
     prompt for all nine voices. `serve` reads the voice ids from `cond/voice_ids.json`, written
-    in the view when its vectors were split, never from the live snapshot config.
+    in the view when its vectors were split, never from the live snapshot config. It reads them
+    only from a `cond` dir the build itself wrote. An 8m / 15m view links the snapshot's own
+    `cond` entry, if any, and never reads it.
   - **Unusable paths.** A cache root whose path contains `@` or a glob character (`[`, `]`,
     `*`, `?`; `XDG_CACHE_HOME=/Volumes/x@y/cache`) fails `serve` at start with a message naming
     `XDG_CACHE_HOME`, and so does the quantized-model dir under it and an unpinned local
@@ -306,6 +312,9 @@ pinned like the 31M and fp only. Things to know:
     view's `default-voice.safetensors` is a `.safetensors` file by looking before the first
     `@`, so every utterance would otherwise fail while warmup only logs, and it finds a model
     dir's weights with `glob` on the unescaped path, so `serve` would report missing weights.
+    A snapshot `config.json` that is not a regular file (a FIFO or a directory) fails `serve`
+    at start and `prefetch` for a local `--model`. mlx-audio would otherwise open it blocking
+    and hang.
   - **Temp dirs.** The stale-temp sweep that covers quantize builds also removes abandoned
     compat build dirs (`.compat-*.tmp-*`) and a crashed server's private view, but skips a dir
     whose process (the pid in its name) is still alive and a dir whose newest entry changed
@@ -316,7 +325,7 @@ pinned like the 31M and fp only. Things to know:
   latent), advertised as `reuben`, `sterling`, `russell`, `toby` (male) and `harper`, `tilly`,
   `marlowe`, `brooklyn`, `freya` (female), with no `default`; a client that names no voice gets
   `reuben`. The card declares no license (the server warns at start; check the terms before
-  commercial use). Its lookup is a constant vector, so the compat dir drops it from the weights,
+  commercial use). Its lookup is a constant vector, so the compat view drops it from the weights,
   precomputes one vector per voice and the backend selects it per utterance under the Metal
   lock. Checked 2026-12-14: male voices measure F0 116-132 Hz, female 171-194 Hz, matching the
   card; four voices transcribe back at word similarity 1.00. It cannot import custom voices.
