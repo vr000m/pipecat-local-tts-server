@@ -38,9 +38,7 @@ from tts_server.client import TTSClient
 
 
 async def main(socket_path, timeout=60):
-    client = TTSClient(
-        socket_path=socket_path, auth_token=os.environ.get("TTS_WS_TOKEN")
-    )
+    client = TTSClient(socket_path=socket_path, auth_token=os.environ.get("TTS_WS_TOKEN"))
     pcm = bytearray()
     try:
         async with asyncio.timeout(timeout):
