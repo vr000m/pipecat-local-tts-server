@@ -1851,7 +1851,7 @@ def test_the_quantized_dir_is_flushed_before_its_rename_too(tmp_path, monkeypatc
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
 
     def quantize(snapshot, dest, bits):
-        os.makedirs(dest)
+        os.makedirs(dest, exist_ok=True)
         Path(dest, "model.safetensors").write_bytes(b"q")
 
     monkeypatch.setattr(PH, "_quantize", quantize)
@@ -1910,7 +1910,7 @@ def _publish(target: str, tmp_path: Path, monkeypatch) -> Path:
         return dest
 
     def quantize(snapshot, dest, bits):
-        os.makedirs(dest)
+        os.makedirs(dest, exist_ok=True)
         Path(dest, "model.safetensors").write_bytes(b"q")
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
@@ -2028,7 +2028,6 @@ async def test_a_restarted_backend_advertises_only_the_new_models_voices(
         await backend.start()
         assert backend.voices() == _EXPECTED_VOICES[kind]
         assert bool(backend._voice_index) == (kind == "nine")
-        assert backend._compat_loaded == (kind != "flat")
         await backend.close()
     assert backend._voice_vectors is None and backend._base_cond is None
 
@@ -2064,7 +2063,11 @@ _GATED = {  # phase -> (module, attribute) of the executor work start() runs in 
     "load": (PH, "_load_model_compat"),
     # The last step of the 9v voice init, after the worker has captured the model.
     "voice": (_FlowLM, "cache_conditioning"),
+    "warmup": (PH.PhononBackend, "_warmup"),
 }
+# Phases whose worker reads the built view: a cancelled start() must leave it in place until
+# that worker ends.
+_READS_VIEW = ("load", "voice", "warmup")
 _OTHER_KIND = {"nine": "small", "small": "nine"}
 
 
@@ -2075,7 +2078,12 @@ def _lifecycle_cells() -> list[tuple[str, str, str]]:
     cells = []
     for kind in ("nine", "small"):
         phases = ["build", "load", "voice"] if kind == "nine" else ["build", "load"]
-        outcomes = ["ok", *(f"{a}@{p}" for a in ("cancel", "fail") for p in phases)]
+        # Warmup failures are logged, not raised: only a cancel ends start() there.
+        outcomes = [
+            "ok",
+            *(f"{a}@{p}" for a in ("cancel", "fail") for p in phases),
+            "cancel@warmup",
+        ]
         for outcome in outcomes:
             for close in ("never", "during", "cancelled", "once", "twice"):
                 cells.append((kind, outcome, close))
@@ -2148,6 +2156,9 @@ async def test_no_private_view_or_atexit_hook_outlives_start_and_close(
         await asyncio.gather(closing, return_exceptions=True)
     elif restarted:
         await restart()
+    if action == "cancel" and phase in _READS_VIEW:
+        # Regression (round 4): the worker still blocks inside the view, so it must be there.
+        assert len(_private_views(cache)) == 1 and len(registered) == 1
     gate.release.set()
     pool.shutdown(wait=True)  # every job a cancelled start() left running has finished
     await asyncio.sleep(0)
@@ -2295,6 +2306,215 @@ async def test_a_small_snapshot_with_a_spoofed_voice_table_serves_only_its_defau
     await backend.close()
 
 
+# -- the check names the tokenizer and default voice mlx-audio opens through the view -----------
+
+
+# flow_lm in mlx-audio's lookup-table form (no ``d_model``): the table's own ``tokenizer_path``.
+_LUT_FLOW = {
+    "flow": {"dim": 8, "depth": 1},
+    "transformer": {
+        "hidden_scale": 2.0,
+        "max_period": 10000,
+        "d_model": 8,
+        "num_heads": 2,
+        "num_layers": 1,
+    },
+    "lookup_table": {"dim": 8, "n_bins": 10, "tokenizer": "sentencepiece", "tokenizer_path": ""},
+}
+
+_DV = "default-voice.safetensors"
+
+# shape -> (small, nine) expectation: ``(tokenizer, default voice)`` the check names, the
+# default voice ``None`` for 9v (the build generates it), or ``None`` when the check refuses.
+# ``...``: depends on the volume's case sensitivity (only the mlx-audio comparison applies).
+# Every shape starts from a complete snapshot holding both root tokenizers.
+_LOADER_EXPECT: dict[str, tuple] = {
+    "both root tokenizers": (("tokenizer.json", _DV), ("tokenizer.json", None)),
+    "only tokenizer.model": (("tokenizer.model", _DV), ("tokenizer.model", None)),
+    "only tokenizer.json": (("tokenizer.json", _DV), ("tokenizer.json", None)),
+    "named + root json": (("tokenizer.json", _DV), ("tokenizer.json", None)),
+    "named, no json": (("custom.model", _DV), ("custom.model", None)),
+    # 9v: the build generates default-voice.safetensors, which would shadow tokenizer.model.
+    "named builtin voice": ((_DV, _DV), None),
+    "named builtin voice, other case": (..., None),
+    "named config": (None, None),
+    "named cond ids": (("tokenizer.model", _DV), None),
+    "lut path": (("assets/tok.model", _DV), ("assets/tok.model", None)),
+    "lut url": (("tokenizer.model", _DV), ("tokenizer.model", None)),
+    "lut dotdot": (None, None),
+    "voices default": (("tokenizer.json", "voices/default.safetensors"), ("tokenizer.json", None)),
+    "voices default is a dir": (None, ("tokenizer.json", None)),
+    "embeddings over voices": (
+        ("tokenizer.json", "embeddings/default.safetensors"),
+        ("tokenizer.json", None),
+    ),
+    "voices upper stem": (
+        ("tokenizer.json", "voices/DEFAULT.safetensors"),
+        ("tokenizer.json", None),
+    ),
+    "voices upper suffix": (("tokenizer.json", _DV), ("tokenizer.json", None)),
+    "voices default, no root": (
+        ("tokenizer.json", "voices/default.safetensors"),
+        ("tokenizer.json", None),
+    ),
+    "other voice, no root": (None, ("tokenizer.json", None)),
+}
+_LOADER_SHAPES = list(_LOADER_EXPECT)
+
+
+def _put(snap: Path, rel: str, data: bytes = b"x") -> None:
+    (snap / rel).parent.mkdir(parents=True, exist_ok=True)
+    (snap / rel).write_bytes(data)
+
+
+def _loader_shape(snap: Path, shape: str) -> None:
+    """Apply a ``_LOADER_EXPECT`` shape to a complete ``_complete_snapshot``."""
+    cfg = json.loads((snap / "config.json").read_text())
+    _put(snap, "tokenizer.json", b"{}")
+    drop_json = shape.startswith("named") and shape != "named + root json"
+    if drop_json or shape == "only tokenizer.model":
+        (snap / "tokenizer.json").unlink()
+    if shape == "only tokenizer.json":
+        (snap / "tokenizer.model").unlink()
+    if shape.startswith("named"):
+        cfg["tokenizer_name"] = {
+            "named + root json": "custom.model",
+            "named, no json": "custom.model",
+            "named builtin voice": _DV,
+            "named builtin voice, other case": "Default-Voice.safetensors",
+            "named config": "config.json",
+            "named cond ids": PC.VOICE_IDS_FILE,
+        }[shape]
+        if cfg["tokenizer_name"] == "custom.model":
+            _put(snap, "custom.model")
+    if shape.startswith("lut"):
+        flow = json.loads(json.dumps(_LUT_FLOW))
+        flow["lookup_table"]["tokenizer_path"] = {
+            "lut path": "assets/tok.model",
+            "lut url": "hf://example/repo/tokenizer.json",
+            "lut dotdot": "../tok.model",
+        }[shape]
+        cfg["flow_lm"] = flow
+        _put(snap, "assets/tok.model")
+    if shape in ("voices default", "embeddings over voices", "voices default, no root"):
+        _put(snap, "voices/default.safetensors")
+    if shape == "embeddings over voices":
+        _put(snap, "embeddings/default.safetensors")
+    if shape == "voices default is a dir":
+        (snap / "voices" / "default.safetensors").mkdir(parents=True)
+    if shape == "voices upper stem":
+        _put(snap, "voices/DEFAULT.safetensors")
+    if shape == "voices upper suffix":
+        _put(snap, "voices/default.SAFETENSORS")
+    if shape == "other voice, no root":
+        _put(snap, "voices/zoey.safetensors")
+    if shape.endswith("no root"):
+        (snap / _DV).unlink(missing_ok=True)
+    (snap / "config.json").write_text(json.dumps(cfg))
+
+
+_LOADER_CELLS = [
+    (kind, shape, _LOADER_EXPECT[shape][i])
+    for shape in _LOADER_SHAPES
+    for i, kind in enumerate(("small", "nine"))
+]
+
+
+def _loader_snapshot(tmp_path: Path, kind: str, shape: str) -> Path:
+    snap = _complete_snapshot(tmp_path, kind)
+    _loader_shape(snap, shape)
+    return snap
+
+
+@pytest.mark.parametrize(("kind", "shape", "expected"), _LOADER_CELLS)
+def test_the_check_names_the_tokenizer_and_default_voice_the_loader_opens(
+    tmp_path, kind, shape, expected
+):
+    """Regression (round 4): the check named ``tokenizer_name`` first (mlx-audio opens the
+    lookup table's ``tokenizer.json`` first), accepted a 9v tokenizer the build then shadows
+    with its generated voice placeholder, and validated the root default voice while mlx-audio
+    plays a ``voices/default.safetensors``. ``test_the_loader_facts_match_what_mlx_audio_opens``
+    ties this table to the installed mlx-audio."""
+    snap = _loader_snapshot(tmp_path, kind, shape)
+    if expected is None:
+        with pytest.raises(ValueError):
+            PC.check_snapshot(str(snap))
+        return
+    PC.check_snapshot(str(snap))
+    if expected is ...:
+        return
+    tokenizer, voice = expected
+    files = PC.loader_files(PC.read_config(str(snap)), str(snap))
+    assert files[-1] == tokenizer
+    if voice is not None:
+        assert files[-2] == voice
+
+
+_LOADABLE_FLAT_FLOW = dict(
+    num_heads=2, num_layers=1, dim_feedforward=512, max_period=10000.0, n_bins=10,
+    lut_dim=8, flow_dim=8, flow_depth=1,
+)  # fmt: skip
+
+
+def _what_mlx_audio_opens(view: Path, snap: Path, kind: str) -> tuple[str, str | None] | None:
+    """``(tokenizer, default voice)`` relative to ``view`` as mlx-audio's own config and voice
+    resolution open them, or ``None`` when either is not the right file: a tokenizer that is
+    not a snapshot file, or a default voice that is not a regular ``default`` file (from the
+    snapshot, or the generated placeholder for 9v)."""
+    from types import SimpleNamespace
+
+    from mlx_audio.tts.models.pocket_tts import config as pocket_config
+    from mlx_audio.tts.models.pocket_tts import pocket_tts as pt
+
+    conf = json.loads((view / "config.json").read_text())
+    if "d_model" in conf["flow_lm"]:
+        conf["flow_lm"].update(_LOADABLE_FLAT_FLOW)
+    conf["model_path"] = str(view)
+    lut = pocket_config.ModelConfig.from_dict(conf).flow_lm.lookup_table
+    tok = Path(lut.tokenizer_path)
+    inside = str(snap.resolve()) + os.sep
+    if not (tok.is_file() and os.path.realpath(tok).startswith(inside)):
+        return None
+    stub = SimpleNamespace(
+        config=SimpleNamespace(model_path=str(view)), mimi=SimpleNamespace(encoder=None)
+    )
+    voice = pt.Model._resolve_audio_prompt(stub, None, None, False)
+    if not isinstance(voice, Path) or not voice.is_file():
+        return None
+    if voice.name != _DV and voice.stem.lower() != "default":
+        return None
+    from_snapshot = os.path.realpath(voice).startswith(inside)
+    if from_snapshot != (kind == "small"):
+        return None
+    rel_voice = os.path.relpath(voice, view) if kind == "small" else None
+    return os.path.relpath(tok, view), rel_voice
+
+
+@pytest.mark.parametrize(("kind", "shape", "expected"), _LOADER_CELLS)
+def test_the_loader_facts_match_what_mlx_audio_opens_for_every_snapshot_shape(
+    tmp_path, monkeypatch, kind, shape, expected
+):
+    """The completeness check and the installed mlx-audio, over the same shapes: a view built
+    WITHOUT the check is loaded by mlx-audio's own tokenizer and voice resolution (config
+    parsing only, no weights, nothing on Metal), and what it opens must be what the check
+    names, or the check must refuse. Fails on an mlx-audio bump that moves either rule."""
+    pytest.importorskip("mlx_audio")
+    _stub_split(monkeypatch)
+    snap = _loader_snapshot(tmp_path, kind, shape)
+    view = tmp_path / "unchecked-view"
+    _put(tmp_path, "tok.model")  # what ``../tok.model`` reaches from the view: outside the snapshot
+    try:
+        PC.check_snapshot(str(snap))
+        named = PC.loader_files(PC.read_config(str(snap)), str(snap))
+        verdict = (named[-1], named[-2] if kind == "small" else None)
+    except ValueError:
+        verdict = None
+    monkeypatch.setattr(PC, "loader_files", lambda cfg, snapshot: [PC.CONFIG_FILE])
+    PC.build_private_view(str(snap), str(view))
+    assert _what_mlx_audio_opens(view, snap, kind) == verdict
+    assert expected is ... or verdict == expected
+
+
 # -- prefetch --check says cached only for a snapshot serve would build a view from ------------
 
 
@@ -2334,6 +2554,8 @@ def _shape(snap: Path, kind: str, shape: str) -> None:
         name_tokenizer("assets/../custom.model")
     elif shape == "tokenizer fallback":  # a missing named file: the loader takes the root one
         name_tokenizer("assets/missing.model")
+    else:
+        _loader_shape(snap, shape)
 
 
 async def _serve_accepts(snap: Path, model: str, monkeypatch) -> bool:
@@ -2362,7 +2584,7 @@ _CHECK_CELLS = [
     (source, kind, shape)
     for source in ("pinned", "local")
     for kind in ("small", "nine")
-    for shape in _CHECK_SHAPES
+    for shape in [*_CHECK_SHAPES, *_LOADER_SHAPES]
     if not (source == "local" and shape == "no config")
 ]
 
@@ -2372,21 +2594,35 @@ _CHECK_CELLS = [
 async def test_prefetch_check_and_serve_give_one_verdict_for_every_snapshot_shape(
     tmp_path, monkeypatch, source, kind, shape
 ):
+    """One verdict per snapshot from serve, the direct pinned build, ``prefetch --check`` and
+    ``prefetch`` (its ``complete.cached``)."""
     from tts_server import prefetch
 
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     monkeypatch.delenv(PH.VOICES_ENV, raising=False)
     _stub_split(monkeypatch)
     snap = _complete_snapshot(tmp_path, kind)
     _shape(snap, kind, shape)
     monkeypatch.setattr(prefetch, "_snapshot_download", lambda spec, **kw: str(snap))
+    monkeypatch.setattr(prefetch, "_progress_class", lambda repo, emit: None)  # no tqdm (lean)
     model = {"small": "phonon-8m", "nine": "phonon-9v"}[kind] if source == "pinned" else str(snap)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     events: list[dict] = []
     assert prefetch._run_check("phonon", model, events.append) == 0
     summary = events[-1]
     assert summary["event"] == "summary"
     assert not (tmp_path / "xdg").exists()  # the check builds nothing
-    assert summary["cached"] == await _serve_accepts(snap, model, monkeypatch)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-fetch"))
+    fetched: list[dict] = []
+    assert prefetch._run_fetch("phonon", model, fetched.append) == 0
+    assert fetched[-1]["event"] == "complete"
+    try:
+        PC.build_pinned_view(str(snap), str(tmp_path / "direct" / "view"))
+        built = True
+    except (OSError, ValueError):
+        built = False
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-serve"))
+    served = await _serve_accepts(snap, model, monkeypatch)
+    assert summary["cached"] == fetched[-1]["cached"] == built == served
 
 
 # -- the mlx-audio loader facts phonon_compat relies on ------------------------------------------
@@ -2410,10 +2646,17 @@ def test_the_pocket_tts_loader_facts_still_hold(tmp_path):
     names = ", ".join(f'"{n}"' for n in PC.TOKENIZER_NAMES)
     assert f"for name in (model.tokenizer_name, {names})" in src
     assert "root / name" in src and "path.is_file()" in src
+    assert 'if "://" not in lut.tokenizer_path:' in src
+    assert "candidates.insert(0, root / lut.tokenizer_path)" in src
+    src = inspect.getsource(pocket_config.FlowLMConfig.from_dict)
+    assert f'"tokenizer_path": "{PC.LUT_TOKENIZER_FLAT}"' in src and '"d_model" in config' in src
     src = inspect.getsource(pt.Model._resolve_audio_prompt)
     dirs = ", ".join(f'root / "{d}"' for d in PC.SHADOWING_DIRS)
     assert f"for directory in ({dirs})" in src
+    assert "p.stem.lower(): p" in src
+    assert f'sorted(directory.glob("{PC.WEIGHTS_GLOB}"))' in src
     assert f'root / "{PC.DEFAULT_VOICE_FILE}"' in src
+    assert 'voices.setdefault("default", default_voice)' in src
 
     # The tokenizer the loader opens is the one ``loader_files`` names, joined as written; a
     # name with ``..`` needs every dir before it, which a normalised check would not see.
@@ -2435,3 +2678,182 @@ def test_the_pocket_tts_loader_facts_still_hold(tmp_path):
     assert opened("assets/tok.model") == str(view / PC.loader_files(named, str(view))[-1])
     shutil.rmtree(view / "assets")
     assert opened("assets/../custom.model") != str(view / "custom.model")
+
+
+# -- a second start() without close() releases the view it displaces ----------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_second_start_without_close_removes_the_first_private_view(
+    seams, small_snapshot, monkeypatch, tmp_path
+):
+    """Regression (round 4): a retried start() (e.g. after a bind failure) replaced the
+    backend's private view without releasing it, so the first dir stayed until exit."""
+    registered: list = []
+    monkeypatch.setattr(PH.atexit, "register", registered.append)
+    monkeypatch.setattr(PH.atexit, "unregister", registered.remove)
+    cache = tmp_path / "xdg" / "pipecat-tts-server" / "phonon"
+    backend = PH.PhononBackend(model=str(small_snapshot))
+    await backend.start()
+    first = Path(backend._private_view.path)
+    await backend.start()
+    second = Path(backend._private_view.path)
+    assert first != second
+    assert _private_views(cache) == [second] and registered == [backend._private_view._atexit]
+    await backend.close()
+    assert _private_views(cache) == [] and registered == []
+
+
+# -- every dir a build creates is private to its owner ------------------------------------------
+
+
+def _mlx_9v_snapshot(tmp_path: Path) -> Path:
+    """A 9v snapshot with real (tiny) mlx weights, so the real split runs."""
+    mx = pytest.importorskip("mlx.core")
+    snap = _nine_snapshot_dir(tmp_path)
+    key = "flow_lm.condition_provider.conditioners.voice_name."
+    mx.save_safetensors(
+        str(snap / "model.safetensors"),
+        {
+            key + "embed.weight": mx.ones((10, 4)),
+            key + "output_proj.weight": mx.ones((_D_MODEL, 4)),
+            "flow_lm.other": mx.ones((2,)),
+        },
+    )
+    return snap
+
+
+def _build_for_mode(target: str, tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    if target == "quantized dir":
+
+        def quantize(snapshot, dest, bits):
+            os.makedirs(dest, exist_ok=True)  # as convert() does
+            Path(dest, "model.safetensors").write_bytes(b"q")
+
+        monkeypatch.setattr(PH, "_quantize", quantize)
+        return Path(PH._ensure_quantized(str(tmp_path), "a" * 40, 8))
+    path_kind, kind = target.split()
+    snap = _mlx_9v_snapshot(tmp_path) if kind == "nine" else _snapshot(tmp_path, _small_cfg())
+    return _build(path_kind, snap, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "target", ["pinned small", "private small", "pinned nine", "private nine", "quantized dir"]
+)
+def test_every_dir_a_build_creates_is_owner_only_under_a_permissive_umask(
+    tmp_path, monkeypatch, target
+):
+    """Regression (round 4): view and temp dirs took the umask (0755 under 022), so a private
+    copy of restricted weights was readable by other local users. The cache parent is the
+    operator's and keeps its mode."""
+    old = os.umask(0o022)
+    try:
+        built = _build_for_mode(target, tmp_path, monkeypatch)
+    finally:
+        os.umask(old)
+    dirs = [built] + [
+        Path(root) / d for root, names, _files in os.walk(built) for d in names
+        if not (Path(root) / d).is_symlink()
+    ]  # fmt: skip
+    assert (built / "cond" in dirs) == target.endswith("nine")
+    assert {d.name: oct(d.stat().st_mode & 0o777) for d in dirs} == {d.name: "0o700" for d in dirs}
+    assert built.parent.stat().st_mode & 0o777 == 0o755
+
+
+# -- one answer to "does this model go through a view" ------------------------------------------
+
+
+_VIEW_MODELS = {  # model -> (snapshot kind, goes through a view)
+    "phonon": ("flat", False),
+    "phonon-q8": ("flat", False),
+    "phonon-8m": ("small", True),
+    "phonon-9v": ("nine", True),
+    "local flat": ("flat", False),
+    "local small": ("small", True),
+    "local nine": ("nine", True),
+    "local no config": (None, False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", list(_VIEW_MODELS))
+async def test_start_and_every_prefetch_hook_agree_on_which_models_use_a_view(
+    tmp_path, monkeypatch, name
+):
+    """``start()``, ``prefetch_specs``, ``prefetch_finalize`` and ``prefetch_check_extra``
+    answer from ``_needs_view``; each must see the same model as view-loaded, the pinned 31M
+    (fp and quantized) and a plain local snapshot included."""
+    from tts_server import prefetch
+
+    kind, expected = _VIEW_MODELS[name]
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey")
+    _stub_split(monkeypatch)
+    snap = tmp_path / "local-model"
+    if kind is None:
+        snap.mkdir()
+        (snap / "model.safetensors").write_bytes(b"w")
+    else:
+        _write_model(snap, kind)
+        (snap / "tokenizer.json").write_text("{}")
+    model = str(snap) if name.startswith("local") else name
+    checked: list[str] = []
+    real_check = PC.check_snapshot
+    monkeypatch.setattr(PC, "check_snapshot", lambda s: (checked.append(s), real_check(s))[1])
+    monkeypatch.setattr(prefetch, "cached_snapshot", lambda spec: str(snap))
+    monkeypatch.setattr(PH, "_snapshot_download", lambda repo, sha: str(snap))
+    monkeypatch.setattr(PH, "_quantize", lambda s, dest, bits: Path(dest, "q").write_bytes(b"q"))
+    monkeypatch.setattr(PH, "_download_voice", lambda *a, **k: str(_voice_file(tmp_path)))
+    monkeypatch.setattr(PC, "load_voice_vectors", lambda path: list(range(9)))
+    loads: list[str] = []
+
+    def load(how):
+        return lambda path: (loads.append(how), _VoiceModel())[1]
+
+    monkeypatch.setattr(PH, "_load_model", load("as given"))
+    monkeypatch.setattr(PH, "_load_model_compat", load("view"))
+    backend = PH.PhononBackend(model=model)
+    await backend.start()
+    await backend.close()
+    verdicts = {"start": loads == ["view"]}
+    voice_specs = [s for s in PH.prefetch_specs(model) if s.kind == "voice"]
+    verdicts["prefetch_specs"] = not voice_specs
+    checked.clear()
+    PH.prefetch_check_extra(model)
+    verdicts["prefetch_check_extra"] = bool(checked)
+    checked.clear()
+    PH.prefetch_finalize(model, None)
+    verdicts["prefetch_finalize"] = bool(checked)
+    assert verdicts == dict.fromkeys(verdicts, expected)
+
+
+def _voice_file(tmp_path: Path) -> Path:
+    path = tmp_path / "voices" / "zoey.safetensors"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"v")
+    return path
+
+
+@pytest.mark.parametrize("json_mode", [True, False])
+def test_prefetch_reports_a_snapshot_serve_would_refuse_as_not_cached(
+    tmp_path, monkeypatch, capsys, json_mode
+):
+    """Regression (round 4): the compat-view prebuild turned the refusal of an incomplete
+    snapshot into a warning and ``complete`` still said ``cached: true``."""
+    from tts_server import prefetch
+
+    snap = _prefetch_snapshot(tmp_path, monkeypatch)
+    _drop(snap, "tokenizers")
+    monkeypatch.setattr(prefetch, "_snapshot_download", lambda spec, **kw: str(snap))
+    monkeypatch.setattr(prefetch, "_progress_class", lambda repo, emit: None)
+    events: list[dict] = []
+    assert prefetch._run_fetch("phonon", "phonon-8m", events.append if json_mode else None) == 0
+    if json_mode:
+        warning, complete = events[-2:]
+        assert warning["event"] == "warning" and warning["repo"] == PH.PHONON_8M_MODEL
+        assert "incomplete" in warning["message"] and "serve would refuse" in warning["message"]
+        assert complete["event"] == "complete" and complete["cached"] is False
+    else:
+        assert "serve would refuse it" in capsys.readouterr().out
+    assert not (tmp_path / "xdg").exists()  # nothing built from it

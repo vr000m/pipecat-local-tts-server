@@ -183,11 +183,13 @@ class BackendPrefetch(Protocol):
 @runtime_checkable
 class SupportsPrefetchFinalize(Protocol):
     """Optional: work to do once the snapshots are cached (phonon converts its
-    quantized aliases). ``emit`` is the JSON-lines sink, ``None`` in text mode."""
+    quantized aliases). ``emit`` is the JSON-lines sink, ``None`` in text mode. A returned
+    dict is merged into the ``complete`` event (e.g. ``{"cached": False}`` for a snapshot
+    the backend's ``start()`` would refuse)."""
 
     def prefetch_finalize(
         self, model: str | None, emit: Callable[[dict[str, Any]], None] | None
-    ) -> None: ...
+    ) -> dict[str, Any] | None: ...
 
 
 @runtime_checkable

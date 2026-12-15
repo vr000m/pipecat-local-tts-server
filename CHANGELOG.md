@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   view; see [docs/backends.md](docs/backends.md#phonon-capabilities-and-voice-selection).
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m`, `phonon-15m` and `phonon-9v`; it still
   applies to the `phonon` backend and its `phonon-q8` / `phonon-q4` aliases.
+- `prefetch` (fetch mode) checks a Phonon compat-view snapshot as `serve` does. A snapshot
+  `serve` would refuse gets a `warning` and `complete{cached: false}`.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 

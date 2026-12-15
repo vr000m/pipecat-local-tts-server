@@ -37,8 +37,8 @@ Phase 0 (2026-08-06, ``mlx-community/fish-audio-s2-pro``) verified:
   per-batch token ceiling EXACTLY. The per-batch ceiling is **NOT** a flat
   ``max_tokens=1024`` — the installed mlx-audio computes
   ``semantic_token_budget = min(max_new_tokens, max(32, text_token_count *
-  12))`` per batch (``fish_speech.py:700-703``), so a SHORT input can truncate
-  well below 1024 tokens too. ``_check_truncation`` below checks the real
+  12))`` per batch (``_iter_codes_for_batch``, ``fish_speech.py:738-742``), so a
+  SHORT input can truncate well below 1024 tokens too. ``_check_truncation`` below checks the real
   formula, not a bare ``>= 1024`` comparison — see ``FishTruncationError``.
 
 Lazy-imports ``mlx_audio`` INSIDE ``start()`` — never at module load (the
@@ -137,12 +137,12 @@ _BRIDGE_MAXSIZE = 8
 #
 # ``_batch_ceiling`` (below) mirrors mlx-audio's PRIVATE per-batch formula —
 # ``semantic_token_budget = min(max_new_tokens, max(32, text_token_count *
-# 12))`` — verbatim from the installed ``fish_speech.py:699-703`` (not a
+# 12))`` — verbatim from the installed ``fish_speech.py:738-742`` (not a
 # public API, not documented, and not covered by mlx-audio's own version
 # guarantees). The real safety net here is the ``mlx-audio==0.6.11`` pin, NOT
 # this reimplementation: the pin is what keeps the mirrored formula in sync
 # with the model code actually running. If a future mlx-audio bump changes
-# ``699-703`` and the pin is bumped WITHOUT re-verifying this formula against
+# ``738-742`` and the pin is bumped WITHOUT re-verifying this formula against
 # the new source, the tripwire silently drifts in one of two directions —
 # neither of which fails loudly on its own:
 #   - if the real ceiling grows (upstream raises the multiplier/floor) and

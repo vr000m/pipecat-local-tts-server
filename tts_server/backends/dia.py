@@ -276,7 +276,7 @@ class DiaBackend:
         self._loaded_model = None
 
 
-# mlx-audio 0.6.1's Dia loader pulls its audio codec from a second repo
+# mlx-audio 0.6.11's Dia loader pulls its audio codec from a second repo
 # (``DAC.from_pretrained`` -> ``snapshot_download(allow_patterns=[*.safetensors, *.json])``).
 DIA_CODEC_REPO = "mlx-community/descript-audio-codec-44khz"
 

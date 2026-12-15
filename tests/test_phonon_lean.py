@@ -345,7 +345,7 @@ class _QuantSpy:
 
     def __call__(self, snapshot_path, dest, bits):
         self.calls.append((snapshot_path, dest, bits))
-        Path(dest).mkdir(parents=True)
+        Path(dest).mkdir(parents=True, exist_ok=True)  # as convert() does
         (Path(dest) / "model.safetensors").write_bytes(b"q")
         if self.exc:
             raise self.exc
@@ -1107,7 +1107,7 @@ def test_resolve_voices_path_preconditions_whole_state_space(
     monkeypatch.setattr(PH, "_download_voice", lambda *_a, **_k: str(path))
     backend = PH.PhononBackend(enabled_voices=["zoey"])
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        got = backend._resolve_voices()
+        got = backend._resolve_voices(None, False)
     assert got == ({"default": None, "zoey": str(path)} if kept else {"default": None})
     skipped = [
         r for r in caplog.records if "zoey" in r.getMessage() and "skipped" in r.getMessage()

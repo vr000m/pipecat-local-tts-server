@@ -1,4 +1,4 @@
-"""Pocket TTS backend (mlx-audio 0.4.4) — streaming + the no-cloning negative guard (5b).
+"""Pocket TTS backend (verified on mlx-audio 0.4.4) — streaming + the no-cloning negative guard (5b).
 
 Like Voxtral, Pocket is a genuine `streaming:true` sub-segment streamer
 (`generate(stream=True, streaming_interval=...)` yields a `GenerationResult`
@@ -276,7 +276,7 @@ class PocketBackend:
         self._loaded_model = None
 
 
-# Predefined voice embeddings mlx-audio 0.6.1 fetches lazily at generate time
+# Predefined voice embeddings mlx-audio 0.6.11 fetches lazily at generate time
 # (``utils.PREDEFINED_VOICES``: ``hf://<repo>/embeddings/<name>.safetensors@<sha>``).
 # Fallback values for when mlx-audio is not importable; read live otherwise.
 _POCKET_VOICES_REPO = "kyutai/pocket-tts-without-voice-cloning"

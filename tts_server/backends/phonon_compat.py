@@ -5,9 +5,8 @@
 (the Mimi decoder runs at 128 dimensions, with no output projection) and a ``speaker_mimi``
 section for a speaker encoder whose weights are NOT in the checkpoint. ``phonon-9v`` has
 neither (its Mimi section is the flat 31M form; verified against the pinned config, 2026-12):
-only the ``voice_name`` conditioner below. mlx-audio (verified on 0.6.11) mis-sizes three
-things for the ``decoder_dimension`` config; this module fixes them without touching
-mlx-audio on disk:
+only the ``voice_name`` conditioner below. mlx-audio (verified on 0.6.11) cannot load the
+``decoder_dimension`` config as is. Two fixes make it load, neither touching mlx-audio on disk:
 
 1. ``rewrite_config`` converts ``mimi`` to mlx-audio's nested form (SEANet decoder
    dimension = ``decoder_dimension``; decoder transformer in 512 -> out 128; encoder off).
@@ -79,6 +78,7 @@ __all__ = [
     "check_snapshot",
     "load_voice_vectors",
     "loader_patches",
+    "private_mkdir",
     "private_view_path",
     "publish",
     "snapshot_needs_compat",
@@ -112,11 +112,16 @@ _COND_DIR = os.path.dirname(VOICE_VECTORS_FILE)
 # off the installed source and fails when it moves.
 # Weights: ``mlx_audio.utils.load_weights`` merges every top-level match of this glob.
 WEIGHTS_GLOB = "*.safetensors"
-# Tokenizer: ``ModelConfig.from_dict`` tries the config's ``tokenizer_name`` (joined to the
-# model dir), then these, in this order.
+# Tokenizer: ``ModelConfig.from_dict`` joins each candidate to the model dir and opens the first
+# regular file: the lookup table's ``tokenizer_path`` (unless it holds ``://``; for a flat
+# ``d_model`` flow_lm, ``FlowLMConfig.from_dict`` sets it to ``LUT_TOKENIZER_FLAT``), then the
+# config's ``tokenizer_name``, then ``TOKENIZER_NAMES``.
+LUT_TOKENIZER_FLAT = "tokenizer.json"
 TOKENIZER_NAMES = ("tokenizer.model", "tokenizer.json")
-# Voices: ``Model._resolve_audio_prompt`` collects the ``*.safetensors`` in these dirs first and
-# only then adds ``DEFAULT_VOICE_FILE`` as ``default`` (``setdefault``: a dir entry wins).
+# Voices: ``Model._resolve_audio_prompt`` maps each ``*.safetensors`` (case-sensitive glob) in
+# these dirs, in this order and sorted, by its lowercased stem (a later one replaces an earlier
+# one), and only then adds ``DEFAULT_VOICE_FILE`` as ``default`` (``setdefault``: a dir entry
+# wins). The default voice is the entry mapped to ``default``.
 SHADOWING_DIRS = ("voices", "embeddings")
 DEFAULT_VOICE_FILE = "default-voice.safetensors"
 _VOICE_KEY_PREFIX = f"flow_lm.condition_provider.conditioners.{VOICE_CONDITIONER}."
@@ -264,6 +269,15 @@ def _generated_names(cfg: dict[str, Any]) -> tuple[frozenset[str], frozenset[str
     return written, frozenset({CONFIG_FILE, weights, DEFAULT_VOICE_FILE})
 
 
+def _built_files(cfg: dict[str, Any]) -> frozenset[str]:
+    """Every file, relative to the view, that the build writes itself."""
+    if voice_ids(cfg) is None:
+        return frozenset({CONFIG_FILE})
+    return frozenset(
+        {CONFIG_FILE, weights_name(cfg), DEFAULT_VOICE_FILE, VOICE_VECTORS_FILE, VOICE_IDS_FILE}
+    )
+
+
 def _snapshot_links(cfg: dict[str, Any], snapshot: str) -> list[str]:
     """The snapshot entries a view of ``snapshot`` symlinks (everything but the names the build
     writes itself and, for a voice-table model, the directories below).
@@ -351,14 +365,18 @@ def tmp_sibling(final: Path) -> Path:
     return final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
 
 
-def _tokenizer_name(cfg: dict[str, Any]) -> str | None:
-    """The config's ``tokenizer_name`` (``None`` if unset or empty: the loader skips it).
-    ``ValueError`` unless it is a relative path in normal form (``a/b.model``: no ``.``,
-    ``..`` or ``//`` part). The loader joins it to the view as written, so only then is the
-    file checked here, in the snapshot, the file the loader opens through the view."""
-    name = cfg.get("tokenizer_name")
-    if not name:
-        return None
+def private_mkdir(path: Path) -> None:
+    """Create the new dir ``path`` with mode 0o700 whatever the umask. A view or quantized dir
+    holds copies of the snapshot's weights, so a copy must not be readable where the operator
+    restricted the snapshot itself."""
+    os.mkdir(path, 0o700)
+    os.chmod(path, 0o700)
+
+
+def _relative_name(name: Any, field: str) -> str:
+    """``name`` if it is a relative path in normal form (``a/b.model``: no ``.``, ``..`` or
+    ``//`` part), else ``ValueError``. The loader joins it to the view as written, so only then
+    is the file checked here, in the snapshot, the file the loader opens through the view."""
     if (
         not isinstance(name, str)
         or "\0" in name
@@ -366,24 +384,91 @@ def _tokenizer_name(cfg: dict[str, Any]) -> str | None:
         or os.path.normpath(name) != name
         or os.pardir in name.split(os.sep)
     ):
-        raise ValueError(f"unsupported tokenizer_name in config.json: {name!r}")
+        raise ValueError(f"unsupported {field} in config.json: {name!r}")
     return name
 
 
+def tokenizer_candidates(cfg: dict[str, Any]) -> list[str]:
+    """The tokenizer paths, relative to the model dir, that ``ModelConfig.from_dict`` tries
+    for ``cfg`` as the view holds it, in its order (see the loader facts above). An empty name
+    is skipped, as the loader skips it; one that is not a relative path in normal form is a
+    ``ValueError``."""
+    cfg = rewrite_config(cfg)
+    names = [_relative_name(n, "tokenizer_name") for n in (cfg.get("tokenizer_name"),) if n]
+    names += TOKENIZER_NAMES
+    flow = cfg.get("flow_lm")
+    lut: Any = None
+    if isinstance(flow, dict):
+        table = flow.get("lookup_table")
+        lut = (
+            LUT_TOKENIZER_FLAT
+            if "d_model" in flow
+            else (table.get("tokenizer_path") if isinstance(table, dict) else None)
+        )
+    if lut and not (isinstance(lut, str) and "://" in lut):
+        names.insert(0, _relative_name(lut, "flow_lm.lookup_table.tokenizer_path"))
+    return names
+
+
+def _in_view(cfg: dict[str, Any], snapshot: str, name: str) -> str | None:
+    """What the loader finds at ``name`` (relative) in a view of ``snapshot``: ``"built"`` (a
+    file the build writes), ``"snapshot"`` (a regular file the view links) or ``None``. Names
+    under a built top-level entry are matched as a case-insensitive volume matches them."""
+    written, _sources = _generated_names(cfg)
+    top = _norm(name.split(os.sep)[0])
+    if top in {_norm(n) for n in written}:
+        return "built" if _norm(name) in {_norm(f) for f in _built_files(cfg)} else None
+    if voice_ids(cfg) is not None and top in SHADOWING_DIRS:
+        return None  # a voice-table view does not link these (``_snapshot_links``)
+    return "snapshot" if os.path.isfile(os.path.join(snapshot, name)) else None
+
+
+def _loader_tokenizer(cfg: dict[str, Any], snapshot: str) -> str:
+    """The tokenizer the loader opens through a view of ``snapshot``: the first candidate the
+    view holds, or the first candidate when it holds none (reported missing). ``ValueError``
+    when that would be a file the build writes (e.g. a 9v ``tokenizer_name`` of
+    ``default-voice.safetensors``, which the build generates as the voice placeholder)."""
+    candidates = tokenizer_candidates(cfg)
+    for name in candidates:
+        where = _in_view(cfg, snapshot, name)
+        if where == "built":
+            raise ValueError(
+                f"the loader would open {name!r}, a file the compat build writes, as the "
+                "tokenizer; this snapshot is not supported"
+            )
+        if where == "snapshot":
+            return name
+    return candidates[0]
+
+
+def _loader_default_voice(snapshot: str) -> str:
+    """The file, relative to the view, that the loader plays as the default voice from a view
+    of ``snapshot`` without a voice table (the view links every snapshot entry): the last
+    ``SHADOWING_DIRS`` entry whose lowercased stem is ``default``, else ``DEFAULT_VOICE_FILE``."""
+    chosen = DEFAULT_VOICE_FILE
+    for directory in SHADOWING_DIRS:
+        try:
+            entries = sorted(os.listdir(os.path.join(snapshot, directory)))
+        except OSError:
+            continue
+        for entry in entries:
+            if fnmatch.fnmatchcase(entry, WEIGHTS_GLOB) and Path(entry).stem.lower() == "default":
+                chosen = os.path.join(directory, entry)
+    return chosen
+
+
 def loader_files(cfg: dict[str, Any], snapshot: str) -> list[str]:
-    """The files, relative to the view, that mlx-audio 0.6.11's ``pocket_tts`` loader opens
-    from a view of ``snapshot``, joined as the loader joins them: ``config.json``; the weights
-    (the ``weights_name`` file a voice-table build splits, else every top-level
-    ``WEIGHTS_GLOB`` match but the default voice); the tokenizer (the first of
-    ``tokenizer_name`` and ``TOKENIZER_NAMES`` the view holds; a voice-table view does not link
-    ``SHADOWING_DIRS``, see ``_snapshot_links``); and, without a voice table,
-    ``default-voice.safetensors`` (the only voice; without it mlx-audio falls back to a foreign
-    one). Where the loader would find nothing, the entry is the name it tries first. The ONE
-    completeness rule: a view is built only if every entry is a regular file in the snapshot
-    (``_checked_snapshot``), which serve, the build and ``prefetch --check`` all go through."""
-    voice_table = voice_ids(cfg) is not None
+    """The snapshot files, relative to the view, that mlx-audio 0.6.11's ``pocket_tts`` loader
+    opens through a view of ``snapshot``, joined as the loader joins them: ``config.json``; the
+    weights (the ``weights_name`` file a voice-table build splits, else every top-level
+    ``WEIGHTS_GLOB`` match but the default voice); without a voice table, the default voice
+    (``_loader_default_voice``; without one mlx-audio falls back to a foreign voice); last, the
+    tokenizer (``_loader_tokenizer``). Where the loader would find nothing, the entry is the name
+    it tries first. The ONE completeness rule: a view is built only if every entry is a regular
+    file in the snapshot (``_checked_snapshot``), which serve, the build, ``prefetch`` and
+    ``prefetch --check`` all go through."""
     files = [CONFIG_FILE]
-    if voice_table:
+    if voice_ids(cfg) is not None:
         files.append(weights_name(cfg))
     else:
         weights = sorted(
@@ -394,14 +479,8 @@ def loader_files(cfg: dict[str, Any], snapshot: str) -> list[str]:
             and e != DEFAULT_VOICE_FILE
         )
         files += weights or [_DEFAULT_WEIGHTS_NAME]
-        files.append(DEFAULT_VOICE_FILE)
-    tokenizers = [
-        t
-        for t in (_tokenizer_name(cfg), *TOKENIZER_NAMES)
-        if t and not (voice_table and _norm(t.split(os.sep)[0]) in SHADOWING_DIRS)
-    ]
-    found = [t for t in tokenizers if os.path.isfile(os.path.join(snapshot, t))]
-    files.append((found or tokenizers)[0])
+        files.append(_loader_default_voice(snapshot))
+    files.append(_loader_tokenizer(cfg, snapshot))
     return files
 
 
@@ -541,7 +620,7 @@ def build_pinned_view(snapshot: str, dest: str) -> str:
             return str(final)  # a concurrent builder published it while this one waited
         tmp = tmp_sibling(final)
         shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir()
+        private_mkdir(tmp)
         try:
             _build_into(tmp, snapshot)
             publish(tmp, final)
@@ -563,7 +642,7 @@ def build_private_view(snapshot: str, dest: str) -> str:
     reused, and the caller removes it when it stops. A failed build removes ``dest``."""
     final = Path(dest)
     final.parent.mkdir(parents=True, exist_ok=True)
-    final.mkdir()  # exclusive: never builds into an existing dir
+    private_mkdir(final)  # exclusive: never builds into an existing dir
     try:
         _build_into(final, snapshot)
     except BaseException:
@@ -616,7 +695,7 @@ def _split_voice_weights(
         str(dest / DEFAULT_VOICE_FILE),
         {"speaker_wavs": mx.zeros((1, speaker_dim, 0), dtype=mx.float32)},
     )
-    (dest / _COND_DIR).mkdir()
+    private_mkdir(dest / _COND_DIR)
     mx.save_safetensors(str(dest / VOICE_VECTORS_FILE), {"voices": vectors})
 
 

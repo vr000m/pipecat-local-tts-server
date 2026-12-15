@@ -35,7 +35,8 @@ voices from a lookup table). Their newer configs do not load on mlx-audio 0.6.x 
 
 Voices: ``default`` (the model's shipped voice; ``voice`` kwarg omitted) plus the
 operator-enabled catalog voices (``PIPECAT_TTS_PHONON_VOICES``, comma-separated
-slugs). Only enabled voices are downloaded (one file each, pinned voices sha) and
+slugs), except the small checkpoints (above), which advertise their own voices only.
+Only enabled voices are downloaded (one file each, pinned voices sha) and
 advertised; an unknown or unfetchable enabled voice is warned about and skipped
 (Kokoro-style soft failure), never substituted. ``generate(voice=...)`` only ever
 receives an absolute local ``.safetensors`` path resolved here -- no client
@@ -52,8 +53,9 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ..backend import TTSStream
 from . import phonon_compat, phonon_voices
@@ -68,6 +70,8 @@ from ._extras_util import (
 from ._introspect_util import verify_generate_signature
 
 logger = logging.getLogger("tts_server.backends.phonon")
+
+_T = TypeVar("_T")
 
 DEFAULT_PHONON_MODEL = "gradium/phonon-31m-en"
 
@@ -354,6 +358,7 @@ def _ensure_quantized(snapshot_path: str, sha: str, bits: int) -> str:
     tmp = phonon_compat.tmp_sibling(final)
     shutil.rmtree(tmp, ignore_errors=True)
     try:
+        phonon_compat.private_mkdir(tmp)  # convert() writes into an existing dir
         _quantize(snapshot_path, str(tmp), bits)
         phonon_compat.publish(tmp, final)
     finally:
@@ -380,6 +385,17 @@ def _local_model_path(model_id: str) -> str:
     detection, the cache key and the view all see the path mlx-audio would load. An HF repo id
     is returned unchanged."""
     return os.path.expanduser(model_id)
+
+
+def _needs_view(model_id: str) -> bool:
+    """Whether ``model_id`` loads through a compat view: a pinned small checkpoint always (so a
+    snapshot without its config is refused as incomplete, not handed to mlx-audio as is), any
+    other pin (the 31M, fp or quantized) never, and an unpinned local snapshot when its config
+    needs it. The ONE answer ``start()`` and every prefetch hook use."""
+    pin, _bits = _resolve_pin(model_id)
+    if pin is not None:
+        return pin[0] in _SMALL_REPOS
+    return phonon_compat.snapshot_needs_compat(_local_model_path(model_id))
 
 
 def _pinned_view_dest(sha: str) -> Path:
@@ -469,38 +485,46 @@ def _remove_private_view(path: str) -> None:
 
 
 class _PrivateView:
-    """One private compat view (``_private_view_dest``) and the ONE owner of its removal. The
-    dir is removed exactly once, as soon as it is both released and not being built: by
-    ``release()``, or by the build thread as it ends if ``release()`` came first. No coroutine
-    waits for the build, so cancelling ``start()`` or ``close()`` at any point cannot strand
-    the dir. An atexit hook, dropped on removal, covers a process that never releases it."""
+    """One private compat view (``_private_view_dest``) and the ONE owner of its removal. Every
+    startup worker that reads the dir (the build, the model load, the voice-table load, the
+    warmup) runs inside ``hold``. The dir is removed exactly once, as soon as it is released and
+    no worker holds it: by ``release()``, or by the last holding worker as it ends. No coroutine
+    waits for a worker, so cancelling ``start()`` or ``close()`` at any point can neither strand
+    the dir nor remove it under a worker. An atexit hook, dropped on removal, covers a process
+    that never releases it."""
 
     def __init__(self) -> None:
         self.path = _private_view_dest()
         self._lock = threading.Lock()
-        self._building = self._released = False
+        self._holders = 0
+        self._released = False
         self._atexit = functools.partial(_remove_private_view, self.path)
         atexit.register(self._atexit)
 
-    def build(self, snapshot: str) -> str:
-        """Build the view of ``snapshot`` (``_private_view_for``). Runs on a worker thread."""
+    def hold(self, fn: Callable[[], _T]) -> _T:
+        """``fn()``, with the dir kept until it returns. Runs on a worker thread.
+        ``RuntimeError`` (``fn`` not run) once the view is released."""
         with self._lock:
             if self._released:
-                raise RuntimeError("phonon: private compat view released before its build")
-            self._building = True
+                raise RuntimeError("phonon: private compat view released before its worker ran")
+            self._holders += 1
         try:
-            return _private_view_for(snapshot, self.path)
+            return fn()
         finally:
             with self._lock:
-                self._building = False
-                remove = self._released
+                self._holders -= 1
+                remove = self._released and self._holders == 0
             if remove:
                 self._remove()
 
+    def build(self, snapshot: str) -> str:
+        """Build the view of ``snapshot`` (``_private_view_for``). Runs on a worker thread."""
+        return self.hold(lambda: _private_view_for(snapshot, self.path))
+
     def release(self) -> None:
-        """Remove the view now, or when its build ends. Idempotent."""
+        """Remove the view now, or when its last holding worker ends. Idempotent."""
         with self._lock:
-            remove = not (self._released or self._building)
+            remove = not self._released and self._holders == 0
             self._released = True
         if remove:
             self._remove()
@@ -755,29 +779,35 @@ class PhononBackend:
         self._voice_index: dict[str, int] = {}
         self._voice_vectors: Any = None
         self._base_cond: Any = None
-        # True once the model loaded through ``phonon_compat`` (also an unpinned local
-        # snapshot of a small checkpoint, which ``_model_id_is_small`` cannot see).
-        self._compat_loaded = False
 
     # -- startup ----------------------------------------------------------------
 
     async def start(self) -> None:
         views: list[_PrivateView] = []
         try:
-            model, rate, voice_paths, table, compat_loaded = await self._start(views.append)
+            model, rate, voice_paths, table = await self._start(views.append)
         except BaseException:
             for view in views:
                 view.release()
             raise
-        self._private_view = views[0] if views else None
+        # A start() without close() in between (a retried startup) displaces the view of the
+        # model it replaces; nothing else would release it before exit.
+        displaced, self._private_view = self._private_view, (views[0] if views else None)
         self._loaded_model, self.sample_rate = model, rate
-        self._voice_paths, self._compat_loaded = voice_paths, compat_loaded
+        self._voice_paths = voice_paths
         self._voice_index, self._voice_vectors, self._base_cond = table or ({}, None, None)
+        if displaced is not None:
+            displaced.release()
 
-    async def _start(self, own: Any) -> tuple[Any, int, dict[str, str | None], Any, bool]:
-        """Load the model; returns ``(model, rate, voice paths, voice table, compat_loaded)``
-        and writes no backend state. ``own`` receives the private view, if one is created."""
+    async def _start(self, own: Any) -> tuple[Any, int, dict[str, str | None], Any]:
+        """Load the model; returns ``(model, rate, voice paths, voice table)`` and writes no
+        backend state. ``own`` receives the private view, if one is created; every worker that
+        reads it runs inside its ``hold``."""
         loop = asyncio.get_running_loop()
+        private: _PrivateView | None = None
+
+        def held(fn: Callable[[], _T]) -> _T:
+            return private.hold(fn) if private is not None else fn()
 
         pin, bits = _resolve_pin(self._model_id)
         if pin is not None:
@@ -814,11 +844,7 @@ class PhononBackend:
                 "any commercial use",
                 pin[0],
             )
-        # A pinned small model always goes through a view, so a snapshot without its config
-        # is refused as incomplete instead of being handed to mlx-audio as is.
-        compat_loaded = (
-            pin is not None and pin[0] in _SMALL_REPOS
-        ) or phonon_compat.snapshot_needs_compat(local_path)
+        compat_loaded = _needs_view(self._model_id)
         table = None
         if compat_loaded:
             if pin is not None:
@@ -830,8 +856,8 @@ class PhononBackend:
                 own(private)
                 view = await loop.run_in_executor(None, private.build, local_path)
             logger.info("phonon: loading through the small-model compat shim (%s)", view)
-            model = await loop.run_in_executor(None, lambda: _load_model_compat(view))
-            table = await loop.run_in_executor(None, lambda: _voice_table(model, view))
+            model = await loop.run_in_executor(None, held, lambda: _load_model_compat(view))
+            table = await loop.run_in_executor(None, held, lambda: _voice_table(model, view))
         else:
             if pin is None:  # a user-supplied path loaded as given (a pinned one is a cache dir)
                 _require_loader_path(local_path, "the model path", _FIX_LOCAL)
@@ -877,11 +903,11 @@ class PhononBackend:
             list(voice_paths),
         )
 
-        await loop.run_in_executor(None, lambda: self._warmup(model, table))
-        return model, int(rate), voice_paths, table, compat_loaded
+        await loop.run_in_executor(None, held, lambda: self._warmup(model, table))
+        return model, int(rate), voice_paths, table
 
     def _resolve_voices(
-        self, voice_index: dict[str, int] | None = None, compat_loaded: bool = False
+        self, voice_index: dict[str, int] | None, compat_loaded: bool
     ) -> dict[str, str | None]:
         """``default`` first, then each enabled catalog voice that resolved to an
         existing absolute local ``.safetensors`` file whose path mlx-audio can use.
@@ -891,7 +917,7 @@ class PhononBackend:
         paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
         if voice_index:
             return {slug: None for slug in voice_index}
-        if compat_loaded or self._model_id_is_small():
+        if compat_loaded:
             if self._enabled_voices:
                 logger.info(
                     "phonon: %s ignored for %s (only the shipped default voice is advertised)",
@@ -953,10 +979,6 @@ class PhononBackend:
         """Set the conditioning for ``slug`` (caller holds the Metal lock)."""
         table = (self._voice_index, self._voice_vectors, self._base_cond)
         _select_voice(self._loaded_model, table, slug)
-
-    def _model_id_is_small(self) -> bool:
-        pin, _bits = _resolve_pin(self._model_id)
-        return pin is not None and pin[0] in _SMALL_REPOS
 
     def _fetch_voice(self, slug: str, filename: str) -> str | None:
         repo, rev = phonon_voices.VOICES_REPO, phonon_voices.VOICES_REPO_SHA
@@ -1063,11 +1085,9 @@ def prefetch_specs(model: str | None) -> list:
         # Unpinned: ``start()`` hands the id straight to mlx-audio's ``load()``.
         specs = model_specs(model_id, DEFAULT_PHONON_MODEL)
     resolved, _unknown = phonon_voices.resolve_enabled(_enabled_from_env())
-    if (pin is not None and pin[0] in _SMALL_REPOS) or (
-        pin is None and phonon_compat.snapshot_needs_compat(_local_model_path(model_id))
-    ):
-        # Default voice only (shipped in the model repo); the same decision ``start()``
-        # makes for a snapshot it loads through the compat shim (``_compat_loaded``).
+    if _needs_view(model_id):
+        # Default voice only (shipped in the model repo), as ``start()`` advertises for a
+        # model it loads through a compat view.
         resolved = []
     if resolved:
         specs.append(
@@ -1082,6 +1102,37 @@ def prefetch_specs(model: str | None) -> list:
     return specs
 
 
+def _cached_pinned_snapshot(repo: str, sha: str) -> str:
+    """The cached snapshot of ``repo`` at ``sha`` (raises if it is not fully cached)."""
+    from .. import prefetch
+
+    return prefetch.cached_snapshot(
+        prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
+    )
+
+
+def _view_refusal(model_id: str) -> Exception | None:
+    """Why ``serve`` would refuse to build the compat view of ``model_id`` from the snapshot as
+    it is now (``phonon_compat.check_snapshot``; offline, builds nothing), else ``None``: also
+    for a model that needs no view, and for a snapshot that is not cached (its snapshot row
+    already says so). ``prefetch`` and ``prefetch --check`` both answer from this."""
+    try:
+        if not _needs_view(model_id):
+            return None
+    except (OSError, ValueError) as exc:  # e.g. a config.json that is not a regular file
+        return exc
+    pin, _bits = _resolve_pin(model_id)
+    try:
+        snapshot = _cached_pinned_snapshot(*pin) if pin is not None else _local_model_path(model_id)
+    except Exception:  # noqa: BLE001 - not cached: the snapshot row already says so
+        return None
+    try:
+        phonon_compat.check_snapshot(snapshot)
+    except (OSError, ValueError) as exc:
+        return exc
+    return None
+
+
 def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
     """Build the compat view of a pinned small checkpoint (``phonon-8m``/``15m``/``9v``)
     now, so the first ``serve`` does not pay for it (``phonon-9v`` imports mlx to split
@@ -1090,18 +1141,13 @@ def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
     first ``serve`` builds the view itself. The view is keyed on the mlx-audio version, so
     without mlx-audio installed here it would land under a key ``serve`` never reads: that
     is a ``warning`` too, and nothing is built."""
-    from .. import prefetch
-
     try:
         if _mlx_audio_version() == "unknown":
             raise RuntimeError(
                 "mlx-audio is not installed in this environment, so the view cannot be "
                 "keyed for the environment that serves it"
             )
-        snapshot = prefetch.cached_snapshot(
-            prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
-        )
-        _pinned_view_for(snapshot, sha)
+        _pinned_view_for(_cached_pinned_snapshot(repo, sha), sha)
     except Exception as exc:  # noqa: BLE001 - best effort; serve rebuilds it
         message = f"phonon compat view for {repo} was not prebuilt (serve will build it): {exc}"
         logger.warning("prefetch: %s", message)
@@ -1109,61 +1155,51 @@ def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
             emit({"event": "warning", "repo": repo, "message": message})
 
 
-def prefetch_finalize(model: str | None, emit) -> None:
+def prefetch_finalize(model: str | None, emit) -> dict | None:
     """For the ``phonon-q8``/``phonon-q4`` aliases, build the quantized cache now so
-    the first ``serve`` does not pay for the one-time conversion (imports mlx). A pinned
-    small checkpoint gets its compat view built instead (``_prefetch_compat_view``). An
-    unpinned local snapshot gets nothing: its view is private to each ``serve`` process."""
-    from .. import prefetch
+    the first ``serve`` does not pay for the one-time conversion (imports mlx). A model that
+    loads through a compat view (``_needs_view``) is first checked as ``serve`` checks it
+    (``_view_refusal``): a snapshot ``serve`` would refuse is a ``warning`` and
+    ``{"cached": False}`` (merged into ``complete``). Otherwise a pinned small checkpoint gets
+    its view built (``_prefetch_compat_view``); an unpinned local snapshot gets nothing, as its
+    view is private to each ``serve`` process."""
+    model_id = model or DEFAULT_PHONON_MODEL
+    pin, bits = _resolve_pin(model_id)
+    if pin is not None and bits is not None:
+        _prefetch_quantized(pin[0], pin[1], bits, emit)
+        return None
+    refusal = _view_refusal(model_id)
+    if refusal is not None:
+        repo = pin[0] if pin is not None else model_id
+        message = f"serve would refuse {repo}: {refusal}"
+        logger.warning("prefetch: %s", message)
+        if emit is not None:
+            emit({"event": "warning", "repo": repo, "message": message})
+        return {"cached": False}
+    if pin is not None and _needs_view(model_id):
+        _prefetch_compat_view(pin[0], pin[1], emit)
+    return None
 
-    pin, bits = _resolve_pin(model or DEFAULT_PHONON_MODEL)
-    if pin is None:
-        return
-    repo, sha = pin
-    if bits is None:
-        if repo in _SMALL_REPOS:
-            _prefetch_compat_view(repo, sha, emit)
-        return
+
+def _prefetch_quantized(repo: str, sha: str, bits: int, emit) -> None:
     if emit is not None:
         emit({"event": "convert", "repo": repo, "bits": bits, "state": "start", "path": None})
-    snapshot = prefetch.cached_snapshot(
-        prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
-    )
-    path = _ensure_quantized(snapshot, sha, bits)
+    path = _ensure_quantized(_cached_pinned_snapshot(repo, sha), sha, bits)
     if emit is not None:
         emit({"event": "convert", "repo": repo, "bits": bits, "state": "done", "path": path})
 
 
 def prefetch_check_extra(model: str | None) -> dict:
     """``--check`` summary fields: whether a quantized alias is already converted, and
-    ``cached: False`` for a compat-shim snapshot (a pinned small checkpoint or a local one)
-    that ``serve`` would refuse to build a view from (``phonon_compat.check_snapshot``, the
-    same test; offline, builds nothing). Never sets ``cached: True``."""
+    ``cached: False`` for a snapshot ``serve`` would refuse to build a compat view from
+    (``_view_refusal``, the answer ``prefetch`` gives too). Never sets ``cached: True``."""
     model_id = model or DEFAULT_PHONON_MODEL
     pin, bits = _resolve_pin(model_id)
     if pin is not None and bits is not None:
         qdir = _quantized_dir(pin[1], bits)
         return {"quantized": qdir.is_dir(), "quantized_path": str(qdir)}
-    if pin is not None and pin[0] not in _SMALL_REPOS:
-        return {}
-    try:
-        if pin is not None:
-            from .. import prefetch
-
-            snapshot = prefetch.cached_snapshot(
-                prefetch.SnapshotSpec(pin[0], revision=pin[1], allow_patterns=tuple(ALLOW_PATTERNS))
-            )
-        else:
-            snapshot = _local_model_path(model_id)
-    except Exception:  # noqa: BLE001 - not cached: the snapshot row already says so
-        return {}
-    try:
-        # As in ``start()``: a pinned small model always needs a view (a missing config.json
-        # is an incomplete snapshot), a local snapshot only when its config says so.
-        if pin is None and not phonon_compat.snapshot_needs_compat(snapshot):
-            return {}
-        phonon_compat.check_snapshot(snapshot)
-    except (OSError, ValueError) as exc:
-        logger.debug("prefetch: %s would be refused by serve (%s)", snapshot, exc)
+    refusal = _view_refusal(model_id)
+    if refusal is not None:
+        logger.debug("prefetch: %s would be refused by serve (%s)", model_id, refusal)
         return {"cached": False}
     return {}

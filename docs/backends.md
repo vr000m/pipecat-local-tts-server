@@ -265,12 +265,16 @@ pinned like the 31M and fp only. Things to know:
     the compat format: it is built once, into an empty temp dir, and renamed into place under
     one lock file per cache dir (`.compat.lock`, kept). The build refuses a partial snapshot
     (no weights, no tokenizer, or for 8m / 15m no `default-voice.safetensors`), as Hugging Face
-    can return one offline. A snapshot without `config.json` is incomplete too. A tokenizer
-    counts if it is `tokenizer.model`, `tokenizer.json` or the config's `tokenizer_name`.
-    That name must be a relative path in normal form inside the snapshot (no `.`, `..` or
-    `//` part). The loader joins it as written, so any other form is refused.
-    `serve` and `prefetch --check` run the same test, and `--check` reports such a snapshot
-    as not cached. The build flushes every file and directory of the view to disk before the
+    can return one offline. A snapshot without `config.json` is incomplete too. The check
+    names the files mlx-audio 0.6.11 opens, in its order. The tokenizer is the first file
+    found of `tokenizer.json` (the lookup table's path for these configs), the config's
+    `tokenizer_name`, `tokenizer.model` and `tokenizer.json`. That name must be a relative
+    path in normal form inside the snapshot (no `.`, `..` or `//` part). The loader joins it
+    as written, so any other form is refused. A tokenizer that would resolve to a file the
+    build writes, such as `default-voice.safetensors` in a 9v view, is refused. The default
+    voice is a `default.safetensors` in `voices/` or `embeddings/` if one exists, else
+    `default-voice.safetensors`. `serve`, `prefetch` and `prefetch --check` run the same
+    test, and both prefetch modes report such a snapshot as `cached: false`. The build flushes every file and directory of the view to disk before the
     rename. An error while scanning or flushing fails the build, for example `EIO` or
     `ENOSPC`. Only `EINVAL`, `ENOTSUP`, `EOPNOTSUPP` and `ENOSYS` are let through: they mean
     the filesystem cannot flush. After the rename the parent directory is flushed too, best
@@ -289,8 +293,10 @@ pinned like the 31M and fp only. Things to know:
     expanded first, as mlx-audio does) may be edited at any time, so its view is never cached:
     each `serve` process builds a private view in a hidden `.compat-local.tmp-<pid>-<ns>` dir,
     uses it while it runs and removes it on shutdown, at exit, or when its start fails or is
-    cancelled. A start cancelled mid-build removes the dir as soon as the build thread ends;
-    no further `close()` is needed. `prefetch` builds nothing for it. Editing a linked file in place while a server runs is the operator's
+    cancelled. A start cancelled mid-build, mid-load or mid-warmup removes the dir once
+    the last startup thread using it ends; no further `close()` is needed. A second start
+    without `close()` removes the first start's view. Every dir a view build or a
+    quantization creates has mode `0700`, whatever the umask. `prefetch` builds nothing for it. Editing a linked file in place while a server runs is the operator's
     responsibility: the server reads the edited file.
   - **Build safety.** The build writes all of its own files into the empty dir before linking
     any snapshot entry, and a link never overwrites, so it never writes through a snapshot
