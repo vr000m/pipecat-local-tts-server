@@ -236,17 +236,30 @@ pinned like the 31M and fp only. Things to know:
   with that hint otherwise, and `prefetch` shows Hugging Face's own gated-repo error). The 8m and
   15m weights are CC-BY-NC-4.0; the 9v repo declares no license, so check its terms before
   commercial use. The server logs a warning at start for each.
-- **`default` voice only.** Each repo ships one `default-voice.safetensors`; the 31M voice
+- **`default` voice only (8m / 15m).** Each of those two repos ships one
+  `default-voice.safetensors` (`phonon-9v` ships none: the compat build writes an empty
+  placeholder, and it advertises nine named voices instead, below); the 31M voice
   catalog was built for a different speaker space and is not verified against these models, so
-  `PIPECAT_TTS_PHONON_VOICES` is ignored for them. The checkpoints have no speaker encoder, so
+  `PIPECAT_TTS_PHONON_VOICES` is ignored for all three. The checkpoints have no speaker encoder, so
   they cannot clone from audio; a precomputed speaker latent in the same format
   (`speaker_wavs`, `[1, 512, 125]`) is the shape a future custom-voice hook would take.
 - **Compat shim.** Their config carries `mimi.decoder_dimension`, which mlx-audio 0.6.x cannot
   load. `tts_server/backends/phonon_compat.py` rewrites the config into a cached view of the
   snapshot (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha>-mlxaudio<ver>-f<format>`;
-  an unpinned local snapshot is keyed by its path, and a cached view that no longer matches its
-  snapshot is rebuilt) and
-  patches two mlx-audio spots only while the model loads. The weight load stays strict, so a
+  an unpinned local snapshot is keyed by a hash of its resolved path, and a cached view is
+  reused only while it still matches the snapshot: its links, its `config.json` (compared with
+  the rewrite of the current source config) and, for `phonon-9v`, every generated output; it is
+  rebuilt otherwise) and
+  patches two mlx-audio spots only while the model loads. The build writes all of its own files
+  into a fresh temp dir before linking any snapshot entry, then swaps the finished view in under
+  a lock (`<view>.lock`, kept), so it never writes through a snapshot symlink or into the Hugging
+  Face blobs. A hostile or ambiguous snapshot fails the build (`ValueError`, so `serve` fails
+  loudly): a `weights_name` that is not a plain `*.safetensors` basename or collides with a
+  generated file, or a snapshot entry whose name equals a generated one ignoring case and
+  Unicode normalisation (`.source-weights.json`, `Default-Voice.safetensors`, `cond`, ...). A
+  `phonon-9v` view records a `.source-weights.json` stamp (size, mtime, ctime and inode of the
+  source weights) and is rebuilt when it changes. The same stale-temp sweep that covers
+  quantize builds also removes abandoned `.compat-*.tmp-*` build dirs. The weight load stays strict, so a
   future mlx-audio change fails loudly instead of loading wrong. Remove the shim once mlx-audio
   supports the config.
 - **`phonon-9v` has 9 built-in voices instead.** Its voice is a lookup table (not a speaker

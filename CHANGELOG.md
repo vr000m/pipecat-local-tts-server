@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension` config, which
   mlx-audio 0.6.11 cannot load; a gated-repo failure in `serve` now names the fix (`hf auth login`).
   `prefetch` prebuilds their compat view (emits no new event; a failure is a `warning`, and
-  `serve` builds it instead), and stale `.compat-*.tmp-*` build dirs are swept.
+  `serve` builds it instead; this includes mlx-audio not being installed where `prefetch` runs), and stale `.compat-*.tmp-*` build dirs are swept. A cached compat view is rebuilt when its snapshot's `config.json` or weights change, and a snapshot whose entries collide with the view's generated files is refused.
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
   and `phonon-9v` (fixed nine voices); it still applies to the 31M `phonon` backend only.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,

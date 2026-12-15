@@ -201,7 +201,7 @@ field. It needs `huggingface_hub`, which every model extra installs.
 | `progress` | `repo`, `downloaded_bytes`, `total_bytes`, `files_done`, `files_total`. `total_bytes` counts only files still downloading and grows as they are found. |
 | `done` | `repo`, `path`, `size_bytes` |
 | `convert` | `repo`, `bits`, `state` (`start` / `done`), `path` (phonon aliases only) |
-| `warning` | `repo`, `message` (an optional voice snapshot failed; serve skips it too) |
+| `warning` | `repo`, `message` (an optional voice snapshot failed, serve skips it too; or the compat-view prebuild for `phonon-8m` / `phonon-15m` / `phonon-9v` failed or was skipped, e.g. mlx-audio is not installed in the prefetching environment, and serve builds it) |
 | `complete` | `backend`, `model`, `cached`, `size_bytes` |
 | `check` | `repo`, `revision`, `kind`, `required`, `cached`, `path`, `size_bytes` (with `--check`) |
 | `summary` | `backend`, `model`, `cached`, `size_bytes`, plus `quantized` for phonon aliases (with `--check`) |

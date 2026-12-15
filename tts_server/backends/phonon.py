@@ -745,6 +745,15 @@ class PhononBackend:
                 )
             index[slug] = ids.index(value)
         vectors = phonon_compat.load_voice_vectors(compat_path)
+        # mlx does not bounds-check an index: a short or stale vector array would silently
+        # read the wrong row (or past the end) at synthesis time.
+        rows = len(vectors)
+        for slug, i in index.items():
+            if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < rows:
+                raise RuntimeError(
+                    f"phonon: voice {slug!r} has table index {i!r}, outside the {rows} "
+                    "per-voice vectors the compat view holds (stale or corrupt view)"
+                )
         flow = self._loaded_model.flow_lm
         flow.cache_conditioning()
         self._voice_vectors = vectors
@@ -864,8 +873,12 @@ def prefetch_specs(model: str | None) -> list:
         # Unpinned: ``start()`` hands the id straight to mlx-audio's ``load()``.
         specs = model_specs(model_id, DEFAULT_PHONON_MODEL)
     resolved, _unknown = phonon_voices.resolve_enabled(_enabled_from_env())
-    if pin is not None and pin[0] in _SMALL_REPOS:
-        resolved = []  # default voice only (shipped in the model repo)
+    if (pin is not None and pin[0] in _SMALL_REPOS) or (
+        pin is None and phonon_compat.snapshot_needs_compat(model_id)
+    ):
+        # Default voice only (shipped in the model repo); the same decision ``start()``
+        # makes for a snapshot it loads through the compat shim (``_compat_loaded``).
+        resolved = []
     if resolved:
         specs.append(
             SnapshotSpec(
@@ -882,12 +895,19 @@ def prefetch_specs(model: str | None) -> list:
 def _prefetch_compat_view(repo: str, sha: str, emit) -> None:
     """Build the compat view of a pinned small checkpoint (``phonon-8m``/``15m``/``9v``)
     now, so the first ``serve`` does not pay for it (``phonon-9v`` imports mlx to split
-    its weights). Silent by design: the ``prefetch`` event contract has no event for it.
-    A failure (e.g. mlx missing in this env) is a ``warning`` event, never fatal: the
-    first ``serve`` builds the view itself."""
+    its weights). Silent on success by design: the ``prefetch`` event contract has no event
+    for it. A failure (e.g. mlx missing in this env) is a ``warning`` event, never fatal: the
+    first ``serve`` builds the view itself. The view is keyed on the mlx-audio version, so
+    without mlx-audio installed here it would land under a key ``serve`` never reads: that
+    is a ``warning`` too, and nothing is built."""
     from .. import prefetch
 
     try:
+        if _mlx_audio_version() == "unknown":
+            raise RuntimeError(
+                "mlx-audio is not installed in this environment, so the view cannot be "
+                "keyed for the environment that serves it"
+            )
         snapshot = prefetch.cached_snapshot(
             prefetch.SnapshotSpec(repo, revision=sha, allow_patterns=tuple(ALLOW_PATTERNS))
         )
