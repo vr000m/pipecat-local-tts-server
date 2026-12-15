@@ -56,7 +56,7 @@ client = ["websockets>=13.0"]
 # absent; checked on 0.6.1 and 0.6.11), so it is NOT a transitive hard dep of
 # mlx-audio — Kokoro's G2P needs it declared explicitly. ``misaki[en]`` drags in num2words/spacy/en_core_web_sm
 # AND torch, which is what makes this extra heavy (R3); keep it behind the extra.
-kokoro = ["websockets>=13.0", "mlx-audio==0.6.11", "misaki[en]"]
+kokoro = ["websockets>=13.0", "mlx-audio==0.6.12", "misaki[en]"]
 # Full server install with the Voxtral TTS mlx-audio backend (Phase 5a) — the
 # streaming reference backend (native ``stream``/``streaming_interval``, no
 # ``ref_audio`` cloning channel).
@@ -76,7 +76,7 @@ kokoro = ["websockets>=13.0", "mlx-audio==0.6.11", "misaki[en]"]
 # (code), not the weights; the weights download on first ``serve``. Operators
 # are responsible for honouring the model license. Kokoro (Apache-2.0) remains
 # the default commercial-safe backend. See README → "Backends & licenses".
-voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "mistral-common[audio]>=1.11,<2"]
+voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.12", "mistral-common[audio]>=1.11,<2"]
 # Full server install with the Pocket TTS mlx-audio backend (Phase 5b) — a
 # second streaming:true backend; also the no-cloning negative-guard backend
 # (its generate() exposes ref_audio/frames_after_eos which we deliberately leave
@@ -94,7 +94,7 @@ voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "mistral-common[audio]>=
 # via the HF model card). Unlike voxtral_tts (CC-BY-NC), Pocket is
 # commercial-safe. The package ships only runtime; weights download on first
 # ``serve``. See README → "Backends & licenses".
-pocket_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "requests"]
+pocket_tts = ["websockets>=13.0", "mlx-audio==0.6.12", "requests"]
 # Full server install with the dia multi-speaker DIALOGUE mlx-audio backend
 # (Phase 5c / its own plan) — a segment-level (``split_pattern='\n'``, like
 # Kokoro) ``streaming:false`` backend. Speakers are addressed purely in-text via
@@ -110,7 +110,7 @@ pocket_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "requests"]
 # under **Apache-2.0** — permissive, commercial use allowed. The package ships
 # only runtime; weights download on first ``serve``. See README → "Backends &
 # licenses".
-dia = ["websockets>=13.0", "mlx-audio==0.6.11"]
+dia = ["websockets>=13.0", "mlx-audio==0.6.12"]
 # Full server install with the Qwen3-TTS mlx-audio backend (its own plan) — a
 # Voxtral-derived ``streaming:true`` sub-segment streamer (native
 # ``stream``/``streaming_interval``; token-quantized cadence). The default model
@@ -129,7 +129,7 @@ dia = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # tag ``license: apache-2.0``; the HF repo ships **no LICENSE file** (verified
 # in the Phase-0 gate, Q6). The package ships only runtime; weights download on
 # first ``serve``. See README → "Backends & licenses".
-qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
+qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.12"]
 # Full server install with the Fish Audio S2 Pro mlx-audio backend (its own
 # plan) — a dia-derived ``streaming:false`` segment-level backend (it calls
 # ``generate(stream=False)``; mlx-audio 0.6.11's ``stream=True`` path is not adopted). Default
@@ -153,7 +153,7 @@ qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # Q6) — see README → "Backends & licenses" before using this backend
 # commercially. The package ships only runtime; weights download on first
 # ``serve``.
-fish_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
+fish_tts = ["websockets>=13.0", "mlx-audio==0.6.12"]
 # Full server install with the Phonon (Gradium ``phonon-31m-en``) backend — a
 # ``streaming:true`` model served through mlx-audio's ``pocket_tts`` module.
 # Loads a PINNED model revision (HF HEAD's ``gradium_phonon_tts`` model_type is
@@ -161,7 +161,7 @@ fish_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # ceiling). ``requests`` is listed as in the pocket_tts extra. ``huggingface_hub`` is
 # imported directly (lazily, in ``start()``) for the revision-pinned snapshot and
 # per-voice downloads; the offline-cache behaviour relied on is a 2.x behaviour.
-phonon = ["websockets>=13.0", "mlx-audio==0.6.11", "requests", "huggingface_hub>=2.0"]
+phonon = ["websockets>=13.0", "mlx-audio==0.6.12", "requests", "huggingface_hub>=2.0"]
 # Reference Pipecat-framework adapter (``examples/pipecat_tts_service.py``).
 # This is for running the *example*, not the server itself — it pulls the
 # Pipecat framework (and ``client`` for ``tts_server.client``). It is NOT a

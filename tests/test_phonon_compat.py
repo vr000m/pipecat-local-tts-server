@@ -2590,7 +2590,10 @@ def _what_mlx_audio_opens(view: Path, snap: Path, kind: str) -> tuple[str, str |
     if not (tok.is_file() and os.path.realpath(tok).startswith(inside)):
         return None
     stub = SimpleNamespace(
-        config=SimpleNamespace(model_path=str(view)), mimi=SimpleNamespace(encoder=None)
+        config=SimpleNamespace(model_path=str(view)),
+        mimi=SimpleNamespace(encoder=None),
+        # mlx-audio 0.6.12 reads ``flow_lm.voice_name`` first; ``None`` keeps the file-voice path.
+        flow_lm=SimpleNamespace(voice_name=None),
     )
     voice = pt.Model._resolve_audio_prompt(stub, None, None, False)
     if not isinstance(voice, Path) or not voice.is_file():
