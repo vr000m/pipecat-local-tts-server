@@ -183,7 +183,8 @@ re-measurement; the earlier "≈ tens of seconds" figure was a bridge-bug artifa
 ## Phonon capabilities and voice selection
 
 `phonon` is `streaming:true`, 24 kHz, `languages: ["en"]`, `max_text_chars: 2000`,
-with `default` (the model's own shipped voice) always advertised; `voice_count` is
+with `default` (the model's own shipped voice) always advertised, except for `phonon-9v`
+(nine named voices, no `default`); `voice_count` is
 `default` plus the enabled voices that resolved (1 when `PIPECAT_TTS_PHONON_VOICES` is
 unset). Latency/RTF: see the [profiling results](../scripts/profiling/README.md).
 
@@ -199,8 +200,9 @@ depends on the words). Punctuated text is unaffected: in the Phase 0 gate
 ([`phonon_phase0_gate.py`](../tests/smoke/phonon_phase0_gate.py), recorded in the Phonon dev plan's findings) a
 2008-character, 376-word commit returned the full 112.4 s.
 `max_text_chars` does not guard this, so chunk text at sentence boundaries. The guard is
-on only for the pinned model revision (the default repo id and the `phonon` / `phonon-q8` /
-`phonon-q4` aliases). It starts OFF, with a warning, for an unpinned `--model` (another
+on only for a pinned model revision with a measured ceiling (the default repo id, the `phonon` /
+`phonon-q8` / `phonon-q4` aliases and the small `phonon-8m` / `phonon-15m` / `phonon-9v`
+aliases). It starts OFF, with a warning, for an unpinned `--model` (another
 repo id or a local path), for a pinned repo or revision without a measured ceiling, and
 when the installed mlx-audio lacks the chunk method; the ~45 s ceiling was measured only
 on the pinned weights, so such a model can still return a clipped sentence as a clean
@@ -240,7 +242,9 @@ pinned like the 31M and fp only. Things to know:
   (`speaker_wavs`, `[1, 512, 125]`) is the shape a future custom-voice hook would take.
 - **Compat shim.** Their config carries `mimi.decoder_dimension`, which mlx-audio 0.6.x cannot
   load. `tts_server/backends/phonon_compat.py` rewrites the config into a cached view of the
-  snapshot (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha>-mlxaudio<ver>`) and
+  snapshot (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha>-mlxaudio<ver>-f<format>`;
+  an unpinned local snapshot is keyed by its path, and a cached view that no longer matches its
+  snapshot is rebuilt) and
   patches two mlx-audio spots only while the model loads. The weight load stays strict, so a
   future mlx-audio change fails loudly instead of loading wrong. Remove the shim once mlx-audio
   supports the config.

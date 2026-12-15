@@ -45,6 +45,10 @@ _PATCH_LOCK = threading.Lock()
 
 _MIMI_PASSTHROUGH = ("sample_rate", "channels", "frame_rate", "gelu")
 
+# Bump when ``rewrite_config`` / ``_split_voice_weights`` change what they write, so a cached
+# compat dir built by older code is not reused (it is part of the cache key, see phonon.py).
+COMPAT_FORMAT = 1
+
 VOICE_CONDITIONER = "voice_name"
 VOICE_VECTORS_FILE = os.path.join("cond", "voice_conditioning.safetensors")
 _VOICE_KEY_PREFIX = f"flow_lm.condition_provider.conditioners.{VOICE_CONDITIONER}."
@@ -124,13 +128,42 @@ def compat_dir(snapshot: str) -> bool:
         return False
 
 
+def _skipped_names(cfg: dict[str, Any]) -> set[str]:
+    """Snapshot entries the compat dir does NOT symlink (it writes its own)."""
+    if voice_ids(cfg) is None:
+        return {"config.json"}
+    weights_name = str(cfg.get("weights_name") or "model.safetensors")
+    return {"config.json", weights_name, "default-voice.safetensors"}
+
+
+def _view_is_current(final: Path, snapshot: str) -> bool:
+    """Whether the cached ``final`` is still a view of THIS ``snapshot``: every symlinked
+    entry points at the snapshot's current file. A dir built for another snapshot (an
+    unpinned local path) or left dangling by a moved/cleared Hugging Face cache is stale."""
+    try:
+        with open(os.path.join(snapshot, "config.json"), encoding="utf-8") as fh:
+            skip = _skipped_names(json.load(fh))
+        for entry in os.scandir(snapshot):
+            if entry.name in skip:
+                continue
+            link = final / entry.name
+            if not link.is_symlink() or os.path.realpath(link) != os.path.realpath(entry.path):
+                return False
+        return (final / "config.json").is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def build_compat_dir(snapshot: str, dest: str) -> str:
     """Materialise ``dest``: every snapshot file symlinked except ``config.json``, which
-    is the rewritten one. Crash-safe (temp sibling + atomic rename); an existing
-    ``dest`` is reused. Returns ``dest``."""
+    is the rewritten one. Crash-safe (temp sibling + atomic rename). An existing ``dest``
+    is reused only while it is still a view of ``snapshot`` (``_view_is_current``);
+    otherwise it is rebuilt. Returns ``dest``."""
     final = Path(dest)
     if final.is_dir():
-        return str(final)
+        if _view_is_current(final, snapshot):
+            return str(final)
+        shutil.rmtree(final, ignore_errors=True)
     final.parent.mkdir(parents=True, exist_ok=True)
     tmp = final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
     shutil.rmtree(tmp, ignore_errors=True)
@@ -140,7 +173,7 @@ def build_compat_dir(snapshot: str, dest: str) -> str:
             cfg = json.load(fh)
         voices = voice_ids(cfg)
         weights_name = str(cfg.get("weights_name") or "model.safetensors")
-        skip = {"config.json"} | ({weights_name, "default-voice.safetensors"} if voices else set())
+        skip = _skipped_names(cfg)
         for entry in os.scandir(snapshot):
             if entry.name not in skip:
                 os.symlink(os.path.realpath(entry.path), tmp / entry.name)

@@ -2,6 +2,10 @@
 
 Draft only; not filed. The maintainer decides whether to open it.
 
+**Update 2026-12-14:** mlx-audio 0.6.11 loads the 31M HEAD config, so the problem below
+no longer reproduces on the repo's pin. The revision pin is kept (the ~45 s chunk ceiling
+was measured on the pinned sha). The text below is the original 0.6.1 report.
+
 ## Problem
 
 `gradium/phonon-31m-en` at HEAD sets

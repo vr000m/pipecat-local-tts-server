@@ -80,9 +80,10 @@ voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "mistral-common[audio]>=
 #
 # mlx-audio is pinned to 0.6.11 (R8). Pocket needs no bespoke tokenizer dep: its
 # tokenizer (sentencepiece) plus huggingface-hub/transformers are transitive hard
-# deps of mlx-audio. ``requests`` is the exception: 0.6.1's pocket_tts module
-# imports it (``pocket_tts/utils.py``) but mlx-audio does not declare it (and
-# huggingface-hub>=1.0 no longer brings it in), so it is listed explicitly.
+# deps of mlx-audio. ``requests`` is listed explicitly: 0.6.1's pocket_tts module
+# imports it (``pocket_tts/utils.py``) without mlx-audio declaring it (and
+# huggingface-hub>=1.0 no longer brings it in); 0.6.11 declares it, so the entry is
+# now redundant but harmless.
 #
 # LICENSE NOTE: the Pocket TTS weights (``mlx-community/pocket-tts``) are
 # **CC-BY-4.0** — permissive, commercial use allowed WITH attribution (verified
@@ -150,10 +151,10 @@ qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # ``serve``.
 fish_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # Full server install with the Phonon (Gradium ``phonon-31m-en``) backend — a
-# ``streaming:true`` model served through mlx-audio 0.6.1's ``pocket_tts``
-# module. Loads a PINNED model revision (HF HEAD's ``gradium_phonon_tts``
-# model_type is unsupported by 0.6.1). ``requests`` is undeclared by 0.6.1's
-# ``pocket_tts/utils.py`` (same as the pocket_tts extra). ``huggingface_hub`` is
+# ``streaming:true`` model served through mlx-audio's ``pocket_tts`` module.
+# Loads a PINNED model revision (HF HEAD's ``gradium_phonon_tts`` model_type is
+# unsupported by 0.6.1; 0.6.11 loads it, the pin stays for the measured chunk
+# ceiling). ``requests`` is listed as in the pocket_tts extra. ``huggingface_hub`` is
 # imported directly (lazily, in ``start()``) for the revision-pinned snapshot and
 # per-voice downloads; the offline-cache behaviour relied on is a 2.x behaviour.
 phonon = ["websockets>=13.0", "mlx-audio==0.6.11", "requests", "huggingface_hub>=2.0"]

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import types
 from pathlib import Path
@@ -150,6 +151,37 @@ def test_build_compat_dir_reuses_an_existing_dir(tmp_path):
     assert marker.read_text() == "keep"
 
 
+def test_build_compat_dir_rebuilds_a_view_of_another_snapshot(tmp_path):
+    """A cached dir whose links point elsewhere (another snapshot, a moved HF cache) is
+    not reused: it would load the wrong weights or fail on dangling links."""
+    first = _snapshot(tmp_path, _small_cfg())
+    dest = tmp_path / "compat-shared"
+    PC.build_compat_dir(str(first), str(dest))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "config.json").write_text(json.dumps(_small_cfg()))
+    (other / "model.safetensors").write_bytes(b"other-weights")
+    (other / "default-voice.safetensors").write_bytes(b"v")
+    PC.build_compat_dir(str(other), str(dest))
+    assert (dest / "model.safetensors").read_bytes() == b"other-weights"
+    assert os.path.realpath(dest / "model.safetensors") == os.path.realpath(
+        other / "model.safetensors"
+    )
+
+
+def test_compat_dir_for_keys_unpinned_snapshots_by_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(_small_cfg()))
+    dir_a = PH._compat_dir_for(str(a), None)
+    dir_b = PH._compat_dir_for(str(b), None)
+    assert dir_a != dir_b
+    assert dir_a == PH._compat_dir_for(str(a), None)  # stable for the same path
+    assert f"-f{PC.COMPAT_FORMAT}" in Path(dir_a).name
+
+
 def test_build_compat_dir_failure_leaves_no_dir(tmp_path):
     snap = tmp_path / "empty-snap"
     snap.mkdir()  # no config.json -> the build fails
@@ -269,6 +301,19 @@ async def test_small_model_ignores_enabled_catalog_voices(
 
 
 @pytest.mark.asyncio
+async def test_unpinned_local_small_snapshot_ignores_enabled_catalog_voices(
+    seams,
+    small_snapshot,
+    monkeypatch,  # noqa: F811
+):
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey,juniper")
+    backend = PH.PhononBackend(model=str(small_snapshot))
+    await backend.start()
+    assert backend.voices() == ["default"]
+    assert seams.voice_calls == []
+
+
+@pytest.mark.asyncio
 async def test_small_model_warns_non_commercial_and_installs_the_tripwire(
     seams,
     small_snapshot,
@@ -385,11 +430,11 @@ def test_nine_voice_table_covers_every_advertised_voice_once():
     )
 
 
-def test_build_compat_dir_splits_the_voice_weights():
+def test_build_compat_dir_splits_the_voice_weights(tmp_path):
     mx = pytest.importorskip("mlx.core")
     import numpy as np
 
-    snap = Path(_nine_snapshot_dir())
+    snap = _nine_snapshot_dir(tmp_path)
     n, dm, vd = 9, 6, 4
     embed = np.arange(10 * vd, dtype=np.float32).reshape(10, vd) / 10
     proj = np.arange(dm * vd, dtype=np.float32).reshape(dm, vd) / 7
@@ -426,13 +471,11 @@ def test_build_compat_dir_splits_the_voice_weights():
     ]
 
 
-def _nine_snapshot_dir() -> str:
-    import tempfile
-
-    snap = Path(tempfile.mkdtemp(prefix="phonon9v-")) / "snap"
+def _nine_snapshot_dir(tmp_path: Path) -> Path:
+    snap = tmp_path / "snap9v"
     snap.mkdir()
     (snap / "config.json").write_text(json.dumps(_nine_cfg()))
-    return str(snap)
+    return snap
 
 
 class _FlowLM:

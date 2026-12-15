@@ -45,6 +45,7 @@ string, ``hf://`` URL or bare name reaches it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -343,10 +344,17 @@ def _load_model_compat(path: str) -> Any:
         return _load_model(path)
 
 
-def _compat_dir_for(snapshot: str, sha: str) -> str:
-    """The rewritten-config view of ``snapshot``, keyed by pin sha + mlx-audio version so a
-    pin bump or an mlx-audio upgrade builds a fresh one."""
-    key = f"compat-{sha[:12]}-mlxaudio{_mlx_audio_version()}"
+def _compat_dir_for(snapshot: str, sha: str | None) -> str:
+    """The rewritten-config view of ``snapshot``, keyed by pin sha + mlx-audio version +
+    compat format so a pin bump, an mlx-audio upgrade or a change to the rewrite builds a
+    fresh one. An unpinned snapshot (``sha`` None) is keyed by its resolved path instead,
+    so two local snapshots never share a view (and so never each other's weights)."""
+    ident = (
+        sha[:12]
+        if sha
+        else "local-" + hashlib.sha256(os.path.realpath(snapshot).encode("utf-8")).hexdigest()[:16]
+    )
+    key = f"compat-{ident}-mlxaudio{_mlx_audio_version()}-f{phonon_compat.COMPAT_FORMAT}"
     return phonon_compat.build_compat_dir(
         snapshot, str(_cache_root() / "pipecat-tts-server" / "phonon" / key)
     )
@@ -545,6 +553,9 @@ class PhononBackend:
         self._voice_index: dict[str, int] = {}
         self._voice_vectors: Any = None
         self._base_cond: Any = None
+        # True once the model loaded through ``phonon_compat`` (also an unpinned local
+        # snapshot of a small checkpoint, which ``_model_id_is_small`` cannot see).
+        self._compat_loaded = False
         self._languages: list[str] = list(_STATIC_LANGUAGES)
 
     # -- startup ----------------------------------------------------------------
@@ -589,9 +600,10 @@ class PhononBackend:
             )
         if phonon_compat.compat_dir(local_path):
             compat_path = await loop.run_in_executor(
-                None, lambda: _compat_dir_for(local_path, pin[1] if pin else "unpinned")
+                None, lambda: _compat_dir_for(local_path, pin[1] if pin else None)
             )
             logger.info("phonon: loading through the small-model compat shim (%s)", compat_path)
+            self._compat_loaded = True
             self._loaded_model = await loop.run_in_executor(
                 None, lambda: _load_model_compat(compat_path)
             )
@@ -649,7 +661,7 @@ class PhononBackend:
         paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
         if self._voice_index:
             return {slug: None for slug in self._voice_index}
-        if self._model_id_is_small():
+        if self._compat_loaded or self._model_id_is_small():
             if self._enabled_voices:
                 logger.info(
                     "phonon: %s ignored for %s (only the shipped default voice is advertised)",
