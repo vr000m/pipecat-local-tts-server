@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phonon `--model phonon-8m` / `phonon-15m` / `phonon-9v`: the small Gradium checkpoints
+  (`gradium/phonon-c39ba90f.50`, `gradium/phonon-e73abf82.50`, `gradium/phonon-hda192pw.15`).
+  Gated, fp only, same 45 s chunk ceiling as the 31M. 8m/15m are CC-BY-NC-4.0 with the
+  `default` voice only; 9v declares no license and advertises 9 named voices (reuben,
+  sterling, russell, toby, harper, tilly, marlowe, brooklyn, freya). A loader shim
+  (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension` config, which
+  mlx-audio 0.6.11 cannot load; a gated-repo failure in `serve` now names the fix (`hf auth login`).
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 

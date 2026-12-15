@@ -221,6 +221,43 @@ more than ten minutes old. The server reports the alias you passed as its `model
 uv run python -m tts_server serve --backend phonon --model phonon-q8
 ```
 
+**Small models.** `--model phonon-8m`, `phonon-15m` and `phonon-9v` serve smaller Gradium
+checkpoints
+([`gradium/phonon-c39ba90f.50`](https://huggingface.co/gradium/phonon-c39ba90f.50), 10.8M
+parameters; [`gradium/phonon-e73abf82.50`](https://huggingface.co/gradium/phonon-e73abf82.50),
+17.3M; [`gradium/phonon-hda192pw.15`](https://huggingface.co/gradium/phonon-hda192pw.15), 8.3M),
+pinned like the 31M and fp only. Things to know:
+
+- **Gated and non-commercial.** The 8m and 15m repos are gated (accept the terms on the model page,
+  then `hf auth login` or set `HF_TOKEN` for the account that accepted them; `serve` fails
+  with that hint otherwise, and `prefetch` shows Hugging Face's own gated-repo error) and the weights are CC-BY-NC-4.0. The server logs a
+  warning at start.
+- **`default` voice only.** Each repo ships one `default-voice.safetensors`; the 31M voice
+  catalog was built for a different speaker space and is not verified against these models, so
+  `PIPECAT_TTS_PHONON_VOICES` is ignored for them. The checkpoints have no speaker encoder, so
+  they cannot clone from audio; a precomputed speaker latent in the same format
+  (`speaker_wavs`, `[1, 512, 125]`) is the shape a future custom-voice hook would take.
+- **Compat shim.** Their config carries `mimi.decoder_dimension`, which mlx-audio 0.6.x cannot
+  load. `tts_server/backends/phonon_compat.py` rewrites the config into a cached view of the
+  snapshot (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha>-mlxaudio<ver>`) and
+  patches two mlx-audio spots only while the model loads. The weight load stays strict, so a
+  future mlx-audio change fails loudly instead of loading wrong. Remove the shim once mlx-audio
+  supports the config.
+- **`phonon-9v` has 9 built-in voices instead.** Its voice is a lookup table (not a speaker
+  latent), advertised as `reuben`, `sterling`, `russell`, `toby` (male) and `harper`, `tilly`,
+  `marlowe`, `brooklyn`, `freya` (female), with no `default`; a client that names no voice gets
+  `reuben`. The card declares no license (the server warns at start; check the terms before
+  commercial use). Its lookup is a constant vector, so the compat dir drops it from the weights,
+  precomputes one vector per voice and the backend selects it per utterance under the Metal
+  lock. Checked 2026-12-14: male voices measure F0 116-132 Hz, female 171-194 Hz, matching the
+  card; four voices transcribe back at word similarity 1.00. It cannot import custom voices.
+- **Same 45 s chunk ceiling** as the 31M (measured 564 frames for both, 2026-12-14), so the
+  truncation guard is on, with the same chunk-at-sentence-boundaries advice.
+- **Measured 2026-12-14** (M4 Max, mlx-audio 0.6.11, one 5-6 s utterance through the server;
+  transcribed back with parakeet): 8m RTF ~0.13 / 15m ~0.06 / 31M ~0.06, all three
+  intelligible (word similarity 1.00 for 15m and 31M, 0.94 for 8m, which misheard "Phonon").
+  Not judged by ear; a first-call figure, not a benchmark.
+
 Extra voices are chosen **ahead of time by the operator** with the server env var
 `PIPECAT_TTS_PHONON_VOICES` (comma-separated catalog slugs, e.g.
 `zoey,juniper`; no CLI flag). Only listed voices are downloaded (one file

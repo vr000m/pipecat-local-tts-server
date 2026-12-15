@@ -1,0 +1,531 @@
+"""Small Phonon checkpoints (``phonon-8m`` / ``phonon-15m``): config rewrite, compat dir,
+alias/pin wiring, default-voice-only policy, gated-repo hint. LEAN (no mlx, no
+huggingface_hub): the mlx-audio patch tests skip when mlx_audio is not installed.
+
+The config fixtures are the ``mimi`` / ``fuser`` shape of the real
+``gradium/phonon-c39ba90f.50`` and ``gradium/phonon-31m-en`` configs (trimmed to what the
+rewrite reads).
+"""
+
+# ruff: noqa: F811  (the imported ``seams`` fixture is re-requested by name in test args)
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from tts_server.backends import phonon as PH
+from tts_server.backends import phonon_compat as PC
+
+from .test_phonon_lean import _LOGGER, Seams, _ChunkSpyModel, seams  # noqa: F401
+
+_MIMI_SMALL = {
+    "channels": 1,
+    "sample_rate": 24000,
+    "frame_rate": 12.5,
+    "dimension": 512,
+    "quantizer_dimension": 32,
+    "quantizer_output_dimension": 512,
+    "n_filters": 32,
+    "n_residual_layers": 1,
+    "ratios": [6, 5, 4],
+    "kernel_size": 3,
+    "last_kernel_size": 3,
+    "residual_kernel_size": 3,
+    "dilation_base": 2,
+    "compress": 2,
+    "transformer_d_model": 128,
+    "transformer_num_heads": 2,
+    "transformer_num_layers": 12,
+    "transformer_layer_scale": 0.01,
+    "transformer_context": 250,
+    "transformer_max_period": 10000.0,
+    "transformer_dim_feedforward": 384,
+    "gelu": "erf",
+    "decoder_dimension": 128,
+}
+
+
+def _small_cfg() -> dict:
+    return {"flow_lm": {"d_model": 256}, "mimi": dict(_MIMI_SMALL), "temp": 0.8}
+
+
+def _flat_31m_cfg() -> dict:
+    mimi = {k: v for k, v in _MIMI_SMALL.items() if k != "decoder_dimension"}
+    mimi["transformer_d_model"] = 512
+    return {"flow_lm": {"d_model": 1024}, "mimi": mimi}
+
+
+# --- config rewrite ---------------------------------------------------------------
+
+
+def test_needs_compat_only_for_a_differing_decoder_dimension():
+    assert PC.needs_compat(_small_cfg())
+    assert not PC.needs_compat(_flat_31m_cfg())
+    same = _small_cfg()
+    same["mimi"]["decoder_dimension"] = 512
+    assert not PC.needs_compat(same)
+    assert not PC.needs_compat({})
+    assert not PC.needs_compat({"mimi": "nope"})
+
+
+def test_rewrite_config_builds_the_nested_form_without_mutating_its_input():
+    cfg = _small_cfg()
+    before = json.dumps(cfg, sort_keys=True)
+    out = PC.rewrite_config(cfg)
+    assert json.dumps(cfg, sort_keys=True) == before
+    mimi = out["mimi"]
+    # No flat ``dimension`` at the top: mlx-audio would re-derive the flat form from it.
+    assert "dimension" not in mimi
+    assert mimi["seanet"]["dimension"] == 128
+    assert mimi["seanet"]["ratios"] == [6, 5, 4]
+    assert mimi["seanet"]["pad_mode"] == "constant"
+    assert mimi["transformer"]["input_dimension"] == 512
+    assert mimi["transformer"]["output_dimensions"] == [128]
+    assert mimi["transformer"]["d_model"] == 128
+    assert mimi["transformer"]["dim_feedforward"] == 384
+    assert mimi["quantizer"] == {"dimension": 32, "output_dimension": 512}
+    assert mimi["encoder_enabled"] is False
+    assert (mimi["sample_rate"], mimi["frame_rate"], mimi["gelu"]) == (24000, 12.5, "erf")
+    assert out["flow_lm"] == cfg["flow_lm"] and out["temp"] == 0.8
+
+
+def test_rewrite_config_leaves_a_normal_config_unchanged():
+    cfg = _flat_31m_cfg()
+    assert PC.rewrite_config(cfg) == cfg
+
+
+# --- compat dir ---------------------------------------------------------------------
+
+
+def _snapshot(tmp_path: Path, cfg: dict) -> Path:
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(cfg))
+    (snap / "model.safetensors").write_bytes(b"w")
+    (snap / "default-voice.safetensors").write_bytes(b"v")
+    return snap
+
+
+def test_compat_dir_detects_the_snapshot_config(tmp_path):
+    assert PC.compat_dir(str(_snapshot(tmp_path, _small_cfg())))
+    assert not PC.compat_dir(str(tmp_path / "does-not-exist"))
+    other = tmp_path / "o"
+    other.mkdir()
+    (other / "config.json").write_text(json.dumps(_flat_31m_cfg()))
+    assert not PC.compat_dir(str(other))
+    bad = tmp_path / "b"
+    bad.mkdir()
+    (bad / "config.json").write_text("{not json")
+    assert not PC.compat_dir(str(bad))
+
+
+def test_build_compat_dir_symlinks_files_and_rewrites_only_config(tmp_path):
+    snap = _snapshot(tmp_path, _small_cfg())
+    dest = tmp_path / "cache" / "compat-x"
+    out = PC.build_compat_dir(str(snap), str(dest))
+    assert out == str(dest)
+    assert (dest / "model.safetensors").is_symlink()
+    assert (dest / "model.safetensors").read_bytes() == b"w"
+    assert (dest / "default-voice.safetensors").read_bytes() == b"v"
+    cfg = json.loads((dest / "config.json").read_text())
+    assert not (dest / "config.json").is_symlink()
+    assert cfg["mimi"]["seanet"]["dimension"] == 128
+    # The snapshot's own config is untouched.
+    assert json.loads((snap / "config.json").read_text())["mimi"]["decoder_dimension"] == 128
+    assert [p.name for p in dest.parent.iterdir()] == ["compat-x"]  # no stray temp dir
+
+
+def test_build_compat_dir_reuses_an_existing_dir(tmp_path):
+    snap = _snapshot(tmp_path, _small_cfg())
+    dest = tmp_path / "compat-y"
+    PC.build_compat_dir(str(snap), str(dest))
+    marker = dest / "marker"
+    marker.write_text("keep")
+    PC.build_compat_dir(str(snap), str(dest))
+    assert marker.read_text() == "keep"
+
+
+def test_build_compat_dir_failure_leaves_no_dir(tmp_path):
+    snap = tmp_path / "empty-snap"
+    snap.mkdir()  # no config.json -> the build fails
+    dest = tmp_path / "cache" / "compat-z"
+    with pytest.raises(OSError):
+        PC.build_compat_dir(str(snap), str(dest))
+    assert not dest.exists()
+    assert [p.name for p in dest.parent.iterdir()] == []
+
+
+# --- mlx-audio loader patches (only where mlx_audio is installed) ----------------------
+
+
+def test_loader_patches_apply_then_restore():
+    pytest.importorskip("mlx_audio")
+    from mlx_audio.tts.models.pocket_tts import mimi, pocket_tts
+
+    orig_fc = mimi.MimiAdapter.__dict__["from_config"]
+    orig_init = pocket_tts.Model.__init__
+    with PC.loader_patches():
+        assert mimi.MimiAdapter.__dict__["from_config"] is not orig_fc
+        assert pocket_tts.Model.__init__ is not orig_init
+    assert mimi.MimiAdapter.__dict__["from_config"] is orig_fc
+    assert pocket_tts.Model.__init__ is orig_init
+
+
+def test_loader_patches_restore_after_an_error():
+    pytest.importorskip("mlx_audio")
+    from mlx_audio.tts.models.pocket_tts import pocket_tts
+
+    orig_init = pocket_tts.Model.__init__
+    with pytest.raises(RuntimeError, match="boom"), PC.loader_patches():
+        raise RuntimeError("boom")
+    assert pocket_tts.Model.__init__ is orig_init
+
+
+# --- aliases, pins, ceilings -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("alias", "repo"),
+    [("phonon-8m", PH.PHONON_8M_MODEL), ("phonon-15m", PH.PHONON_15M_MODEL)],
+)
+def test_aliases_resolve_to_pinned_fp_repos(alias, repo):
+    pin, bits = PH._resolve_pin(alias)
+    assert pin == (repo, PH._REVISION_PINS[repo])
+    assert bits is None
+    assert len(pin[1]) == 40
+    assert PH._resolve_pin(f"  {alias.upper()} ")[0] == pin  # strip + casefold
+    assert PH._resolve_pin(repo)[0] == pin  # the raw repo id hits the same pin
+
+
+def test_small_models_have_measured_chunk_ceilings():
+    for repo in (PH.PHONON_8M_MODEL, PH.PHONON_15M_MODEL):
+        assert PH._CHUNK_FRAMES_CEILINGS[(repo, PH._REVISION_PINS[repo])] == 560
+
+
+# --- start(): compat load, default voice only, license warning --------------------------
+
+
+@pytest.fixture
+def small_snapshot(seams, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    snap = tmp_path / "snapshot"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(_small_cfg()))
+    (snap / "model.safetensors").write_bytes(b"w")
+    compat_loads: list[str] = []
+
+    def load_compat(path):
+        compat_loads.append(path)
+        return seams.model
+
+    monkeypatch.setattr(PH, "_load_model_compat", load_compat)
+    seams.compat_loads = compat_loads
+    return snap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["phonon-8m", "phonon-15m"])
+async def test_small_model_loads_through_the_compat_dir_with_the_pinned_sha(
+    seams,
+    small_snapshot,
+    monkeypatch,
+    alias,  # noqa: F811
+):
+    backend = PH.PhononBackend(model=alias)
+    await backend.start()
+    (args, kwargs), *_ = seams.snapshot_calls
+    repo = PH._MODEL_ALIASES[alias][0]
+    assert repo in args and PH._REVISION_PINS[repo] in [*args, *kwargs.values()]
+    assert seams.load_calls == []  # the plain loader is not used
+    (compat_path,) = seams.compat_loads
+    assert Path(compat_path).name.startswith(f"compat-{PH._REVISION_PINS[repo][:12]}-")
+    cfg = json.loads((Path(compat_path) / "config.json").read_text())
+    assert cfg["mimi"]["seanet"]["dimension"] == 128
+    assert backend.voices() == ["default"]
+    assert backend.capabilities()["voice_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_small_model_ignores_enabled_catalog_voices(
+    seams,
+    small_snapshot,
+    monkeypatch,
+    caplog,  # noqa: F811
+):
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey,juniper")
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        backend = PH.PhononBackend(model="phonon-8m")
+        await backend.start()
+    assert backend.voices() == ["default"]
+    assert seams.voice_calls == []  # no catalog voice is even looked up
+    assert any(
+        PH.VOICES_ENV in r.getMessage() and "ignored" in r.getMessage() for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_small_model_warns_non_commercial_and_installs_the_tripwire(
+    seams,
+    small_snapshot,
+    caplog,  # noqa: F811
+):
+    seams.model = _ChunkSpyModel()
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        backend = PH.PhononBackend(model="phonon-15m")
+        await backend.start()
+    assert any("CC-BY-NC" in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
+    fn = backend._loaded_model._generate_audio_stream_short_text
+    assert getattr(fn, "_phonon_tripwire", False)
+
+
+@pytest.mark.asyncio
+async def test_default_model_does_not_warn_or_use_the_compat_loader(seams, caplog):  # noqa: F811
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        backend = PH.PhononBackend()
+        await backend.start()
+    assert not [r for r in caplog.records if "CC-BY-NC" in r.getMessage()]
+    assert len(seams.load_calls) == 1
+
+
+# --- prefetch ---------------------------------------------------------------------------
+
+
+def test_prefetch_small_model_fetches_only_the_pinned_snapshot(monkeypatch):
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey")
+    (spec,) = PH.prefetch_specs("phonon-8m")
+    assert spec.repo_id == PH.PHONON_8M_MODEL
+    assert spec.revision == PH._REVISION_PINS[PH.PHONON_8M_MODEL]
+    assert PH.prefetch_check_extra("phonon-8m") == {}
+
+
+# --- gated repo hint ----------------------------------------------------------------------
+
+
+def test_snapshot_download_adds_a_hint_for_gated_repos(monkeypatch):
+    class GatedRepoError(Exception):
+        pass
+
+    def boom(*_a, **_k):
+        raise GatedRepoError("401 Client Error")
+
+    fake = types.SimpleNamespace(snapshot_download=boom)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+    with pytest.raises(RuntimeError, match=r"gated.*hf auth login") as ei:
+        PH._snapshot_download(PH.PHONON_8M_MODEL, "a" * 40)
+    assert PH.PHONON_8M_MODEL in str(ei.value)
+    assert isinstance(ei.value.__cause__, GatedRepoError)
+
+
+def test_snapshot_download_passes_other_errors_through(monkeypatch):
+    def boom(*_a, **_k):
+        raise ConnectionError("offline")
+
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=boom)
+    )
+    with pytest.raises(ConnectionError):
+        PH._snapshot_download(PH.DEFAULT_PHONON_MODEL, "a" * 40)
+
+
+# --- phonon-9v: voice_name lookup table ---------------------------------------------------
+
+_NINE_IDS = [value for _slug, value in PH._NINE_VOICES]
+# The repo's table is sorted, not in model-card order: a position-based index must follow it.
+_TABLE_IDS = sorted(_NINE_IDS)
+
+
+def _nine_cfg() -> dict:
+    return {
+        "flow_lm": {"d_model": 256},
+        "mimi": {**{k: v for k, v in _MIMI_SMALL.items() if k != "decoder_dimension"}},
+        "conditioners": [
+            {"type": "lut", "lut": {"possible_values": ["0", "1", "2"]}, "name": "num_speakers"},
+            {"type": "lut", "lut": {"possible_values": _TABLE_IDS}, "name": "voice_name"},
+            {"type": "continuous", "continuous": {}, "name": "duration_delta"},
+        ],
+        "fuser": {"sum": ["num_speakers", "voice_name", "duration_delta"], "prepend": ["t"]},
+        "weights_name": "model.safetensors",
+    }
+
+
+def test_voice_ids_and_needs_compat_for_a_voice_table_config():
+    cfg = _nine_cfg()
+    assert PC.voice_ids(cfg) == _TABLE_IDS
+    assert PC.needs_compat(cfg)  # no decoder_dimension, but a voice_name conditioner
+    assert PC.voice_ids(_small_cfg()) is None
+    assert PC.voice_ids({"conditioners": [{"name": "voice_name", "lut": {}}]}) is None
+
+
+def test_rewrite_config_drops_the_voice_conditioner_and_keeps_mimi_flat():
+    cfg = _nine_cfg()
+    out = PC.rewrite_config(cfg)
+    assert [c["name"] for c in out["conditioners"]] == ["num_speakers", "duration_delta"]
+    assert out["fuser"]["sum"] == ["num_speakers", "duration_delta"]
+    assert out["fuser"]["prepend"] == ["t"]
+    assert out["mimi"] == cfg["mimi"]  # decoder_dimension absent: mlx-audio's flat path is fine
+    assert [c["name"] for c in cfg["conditioners"]][1] == "voice_name"  # input untouched
+
+
+def test_nine_voice_table_covers_every_advertised_voice_once():
+    assert len({slug for slug, _v in PH._NINE_VOICES}) == 9
+    assert len(set(_NINE_IDS)) == 9
+    assert PH._resolve_pin("phonon-9v")[0] == (
+        PH.PHONON_9V_MODEL,
+        PH._REVISION_PINS[PH.PHONON_9V_MODEL],
+    )
+    assert (
+        PH._CHUNK_FRAMES_CEILINGS[(PH.PHONON_9V_MODEL, PH._REVISION_PINS[PH.PHONON_9V_MODEL])]
+        == 560
+    )
+
+
+def test_build_compat_dir_splits_the_voice_weights():
+    mx = pytest.importorskip("mlx.core")
+    import numpy as np
+
+    snap = Path(_nine_snapshot_dir())
+    n, dm, vd = 9, 6, 4
+    embed = np.arange(10 * vd, dtype=np.float32).reshape(10, vd) / 10
+    proj = np.arange(dm * vd, dtype=np.float32).reshape(dm, vd) / 7
+    key = "flow_lm.condition_provider.conditioners.voice_name."
+    mx.save_safetensors(
+        str(snap / "model.safetensors"),
+        {
+            key + "embed.weight": mx.array(embed),
+            key + "output_proj.weight": mx.array(proj),
+            key + "learnt_padding": mx.zeros((1, 1, dm)),
+            "mimi.decoder_transformer.output_proj.0.weight": mx.ones((3, 2)),
+            "flow_lm.other": mx.ones((2,)),
+        },
+    )
+    dest = snap.parent / "out"
+    PC.build_compat_dir(str(snap), str(dest))
+    kept = mx.load(str(dest / "model.safetensors"))
+    assert set(kept) == {
+        "mimi.decoder_transformer.output_projs.0.weight",  # renamed for mlx-audio's list
+        "flow_lm.other",
+        "flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight",
+    }
+    assert kept[
+        "flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight"
+    ].shape == (dm, 512)
+    voices = PC.load_voice_vectors(str(dest))
+    assert voices.shape == (n, dm)
+    assert np.allclose(np.array(voices), embed[:n] @ proj.T, atol=1e-5)
+    empty = mx.load(str(dest / "default-voice.safetensors"))["speaker_wavs"]
+    assert empty.shape == (1, 512, 0)  # zero-length: an empty speaker prompt
+    assert json.loads((dest / "config.json").read_text())["fuser"]["sum"] == [
+        "num_speakers",
+        "duration_delta",
+    ]
+
+
+def _nine_snapshot_dir() -> str:
+    import tempfile
+
+    snap = Path(tempfile.mkdtemp(prefix="phonon9v-")) / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(_nine_cfg()))
+    return str(snap)
+
+
+class _FlowLM:
+    def __init__(self):
+        self._conditioning_embedding = None
+        self.cache_calls = 0
+
+    def cache_conditioning(self):
+        self.cache_calls += 1
+        self._conditioning_embedding = 100
+
+
+class _VoiceModel:
+    sample_rate = 24000
+
+    def __init__(self):
+        self.flow_lm = _FlowLM()
+        self.seen_conditioning: list[int] = []
+
+    def generate(self, text, **kwargs):
+        self.seen_conditioning.append(self.flow_lm._conditioning_embedding)
+        return iter(())
+
+
+@pytest.fixture
+def nine_backend(seams, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    snap = tmp_path / "snapshot"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(_nine_cfg()))
+    model = _VoiceModel()
+    monkeypatch.setattr(PH, "_load_model_compat", lambda path: model)
+    # One vector per table position: 0, 1, 2, ... so base + vec[i] == 100 + i.
+    monkeypatch.setattr(PC, "load_voice_vectors", lambda path: list(range(9)))
+    # The real build needs mlx to split the weights; here only the config rewrite matters.
+    monkeypatch.setattr(PH, "_compat_dir_for", lambda snapshot, sha: str(tmp_path / "compat"))
+    seams.nine_model = model
+    return PH.PhononBackend(model="phonon-9v")
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_backend_advertises_the_nine_voices_in_card_order(nine_backend):
+    await nine_backend.start()
+    assert nine_backend.voices() == [slug for slug, _v in PH._NINE_VOICES]
+    assert nine_backend.capabilities()["voice_count"] == 9
+    assert "default" not in nine_backend.voices()
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_index_follows_the_repos_table_position(nine_backend):
+    await nine_backend.start()
+    for slug, value in PH._NINE_VOICES:
+        assert nine_backend._voice_index[slug] == _TABLE_IDS.index(value)
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_stream_sets_the_voice_conditioning_before_generate(nine_backend, seams):  # noqa: F811
+    await nine_backend.start()
+    model = seams.nine_model
+    model.seen_conditioning.clear()
+    for slug in ("harper", "reuben", "freya"):
+        stream = await nine_backend.open_stream(voice=slug)
+        stream._text = "hi"
+        list(stream._gen_factory())
+    expect = [100 + nine_backend._voice_index[s] for s in ("harper", "reuben", "freya")]
+    assert model.seen_conditioning == expect
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_no_voice_means_the_first_card_voice(nine_backend, seams):  # noqa: F811
+    await nine_backend.start()
+    model = seams.nine_model
+    model.seen_conditioning.clear()
+    stream = await nine_backend.open_stream(voice=None)
+    stream._text = "hi"
+    list(stream._gen_factory())
+    first = PH._NINE_VOICES[0][0]
+    assert model.seen_conditioning == [100 + nine_backend._voice_index[first]]
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_rejects_unknown_voices_and_never_forwards_a_voice_kwarg(nine_backend):
+    await nine_backend.start()
+    for bad in ("default", "nobody", "../x", "hf://a/b"):
+        with pytest.raises(ValueError, match="unknown voice"):
+            await nine_backend.open_stream(voice=bad)
+    stream = await nine_backend.open_stream(voice="toby")
+    assert stream._voice is None  # no ``voice=`` path/string reaches generate()
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_warns_that_the_card_has_no_license(nine_backend, caplog):
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        await nine_backend.start()
+    assert any("declares no license" in r.getMessage() for r in caplog.records)
+    assert not [r for r in caplog.records if "CC-BY-NC" in r.getMessage()]

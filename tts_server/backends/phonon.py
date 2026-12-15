@@ -26,6 +26,12 @@ into a cache dir keyed by pin sha / bits / group size / mlx-audio version
 (``_quantized_dir``) and loads that. Saves memory / disk / load time, not TTFB/RTF.
 The reported ``model`` stays the alias string the operator passed.
 
+Small checkpoints: ``--model phonon-8m`` / ``phonon-15m`` (``gradium/phonon-c39ba90f.50`` /
+``phonon-e73abf82.50``; gated, CC-BY-NC-4.0, fp only, ``default`` voice only) and
+``phonon-9v`` (``gradium/phonon-hda192pw.15``; gated, no license declared, fp only, 9 named
+voices from a lookup table). Their newer configs do not load on mlx-audio 0.6.x as-is;
+``phonon_compat`` rewrites them and patches the load (see that module).
+
 Voices: ``default`` (the model's shipped voice; ``voice`` kwarg omitted) plus the
 operator-enabled catalog voices (``PIPECAT_TTS_PHONON_VOICES``, comma-separated
 slugs). Only enabled voices are downloaded (one file each, pinned voices sha) and
@@ -48,7 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from ..backend import TTSStream
-from . import phonon_voices
+from . import phonon_compat, phonon_voices
 from ._bridge_stream import BridgedStream
 from ._extras_util import (
     TEMPERATURE_MAX,
@@ -64,9 +70,41 @@ logger = logging.getLogger("tts_server.backends.phonon")
 DEFAULT_PHONON_MODEL = "gradium/phonon-31m-en"
 
 # Per-repo revision pin table {repo_id: full 40-char sha} (Phase 0 Q1/Q2).
+PHONON_8M_MODEL = "gradium/phonon-c39ba90f.50"
+PHONON_15M_MODEL = "gradium/phonon-e73abf82.50"
+PHONON_9V_MODEL = "gradium/phonon-hda192pw.15"
+
 _REVISION_PINS: dict[str, str] = {
     DEFAULT_PHONON_MODEL: "52433c46975bfa13144c56204c9f4ee1c5b148aa",
+    PHONON_8M_MODEL: "eb5811895c01f5e0bbefe8ab8b01b8a890bda080",
+    PHONON_15M_MODEL: "d7791b6ff30a3bf848020aeaa6d423e969fd55e5",
+    PHONON_9V_MODEL: "4153a7aa1f84529ad779a4fdd4debd00aa11d3ba",
 }
+
+# Small checkpoints: gated on the Hub (accept the terms with the HF account whose token the
+# server uses), CC-BY-NC-4.0 (non-commercial), and only their shipped ``default`` voice is
+# advertised -- the 31M voice catalog was built for another speaker space and is not
+# verified against them. They load through ``phonon_compat`` (see that module).
+_SMALL_REPOS = frozenset({PHONON_8M_MODEL, PHONON_15M_MODEL, PHONON_9V_MODEL})
+_NONCOMMERCIAL_REPOS = frozenset({PHONON_8M_MODEL, PHONON_15M_MODEL})
+# The 9-voice repo's card declares no license: warn to check before commercial use.
+_UNLICENSED_REPOS = frozenset({PHONON_9V_MODEL})
+
+# ``phonon-9v``: 9 built-in voices selected by a lookup conditioner (no speaker latents, no
+# ``default`` voice in the checkpoint). ``(advertised slug, voice_name value)`` in the model
+# card's order; the first is used when a client names no voice. The value's index in the
+# repo's ``possible_values`` picks the conditioning vector (``phonon_compat``).
+_NINE_VOICES: tuple[tuple[str, str], ...] = (
+    ("reuben", "CF0NgaMwHMMrHZn0.ba7a5a45@300"),
+    ("sterling", "6MFfc37kq0sBjBjy.ba7a5a45@300"),
+    ("russell", "_6Aslh2DxfmnRLmP.ba7a5a45@300"),
+    ("toby", "dME3IWyZBvmh1n1q.ba7a5a45@300"),
+    ("harper", "4SZHfMpw-p46Ywgs.ba7a5a45@300"),
+    ("tilly", "4rdlkbxRv4m3UQTW.ba7a5a45@300"),
+    ("marlowe", "Bla6SbVMczYnOhfK.ba7a5a45@300"),
+    ("brooklyn", "D6COLz20Hw7uh3UK.ba7a5a45@300"),
+    ("freya", "GgfEkEJtxZR7gnpy.ba7a5a45@300"),
+)
 
 
 def _pin_for(model_id: str) -> tuple[str, str] | None:
@@ -87,6 +125,9 @@ _MODEL_ALIASES: dict[str, tuple[str, int | None]] = {
     "phonon": (DEFAULT_PHONON_MODEL, None),
     "phonon-q8": (DEFAULT_PHONON_MODEL, 8),
     "phonon-q4": (DEFAULT_PHONON_MODEL, 4),
+    "phonon-8m": (PHONON_8M_MODEL, None),
+    "phonon-15m": (PHONON_15M_MODEL, None),
+    "phonon-9v": (PHONON_9V_MODEL, None),
 }
 
 # Quantization group size handed to convert() (part of the quantized-dir key).
@@ -176,7 +217,14 @@ _MAX_TEXT_CHARS = 2000
 # The sha is spelled out (not read from ``_REVISION_PINS``) on purpose: a pin bump must
 # not silently carry the old revision's measurement.
 _DEFAULT_CEILING_KEY = (DEFAULT_PHONON_MODEL, "52433c46975bfa13144c56204c9f4ee1c5b148aa")
-_CHUNK_FRAMES_CEILINGS: dict[tuple[str, str], int] = {_DEFAULT_CEILING_KEY: 560}
+# phonon-8m / phonon-15m / phonon-9v: run-on sentences of 200/300/400 words all stop at 564 frames
+# (45.1 s), same as the 31M (measured 2026-12-14 through the compat loader).
+_CHUNK_FRAMES_CEILINGS: dict[tuple[str, str], int] = {
+    _DEFAULT_CEILING_KEY: 560,
+    (PHONON_8M_MODEL, "eb5811895c01f5e0bbefe8ab8b01b8a890bda080"): 560,
+    (PHONON_15M_MODEL, "d7791b6ff30a3bf848020aeaa6d423e969fd55e5"): 560,
+    (PHONON_9V_MODEL, "4153a7aa1f84529ad779a4fdd4debd00aa11d3ba"): 560,
+}
 _CHUNK_FRAMES_CEILING = _CHUNK_FRAMES_CEILINGS[_DEFAULT_CEILING_KEY]
 
 _TEMPERATURE_MIN = TEMPERATURE_MIN
@@ -196,7 +244,16 @@ def _snapshot_download(repo_id: str, revision: str) -> str:
     """Fetch ``repo_id`` at exactly ``revision`` and return the local snapshot dir."""
     from huggingface_hub import snapshot_download  # type: ignore
 
-    return str(snapshot_download(repo_id, revision=revision, allow_patterns=ALLOW_PATTERNS))
+    try:
+        return str(snapshot_download(repo_id, revision=revision, allow_patterns=ALLOW_PATTERNS))
+    except Exception as exc:  # noqa: BLE001 - re-raised with a hint for gated repos
+        if type(exc).__name__ == "GatedRepoError":
+            raise RuntimeError(
+                f"phonon: {repo_id} is a gated Hugging Face repo: accept its terms on the "
+                "model page and log in with that account (`hf auth login`, or set HF_TOKEN) "
+                f"before starting the server or running prefetch ({exc})"
+            ) from exc
+        raise
 
 
 def _quantize(snapshot_path: str, dest: str, bits: int) -> None:
@@ -277,6 +334,21 @@ def _load_model(path: str) -> Any:
     from mlx_audio.tts.utils import load  # type: ignore
 
     return load(path, lazy=False, strict=True)
+
+
+def _load_model_compat(path: str) -> Any:
+    """``_load_model`` with the ``phonon_compat`` loader patches active (small models)."""
+    with phonon_compat.loader_patches():
+        return _load_model(path)
+
+
+def _compat_dir_for(snapshot: str, sha: str) -> str:
+    """The rewritten-config view of ``snapshot``, keyed by pin sha + mlx-audio version so a
+    pin bump or an mlx-audio upgrade builds a fresh one."""
+    key = f"compat-{sha[:12]}-mlxaudio{_mlx_audio_version()}"
+    return phonon_compat.build_compat_dir(
+        snapshot, str(_cache_root() / "pipecat-tts-server" / "phonon" / key)
+    )
 
 
 def _download_voice(
@@ -361,13 +433,19 @@ class _PhononStream(BridgedStream):
         voice: str | None,
         extras: dict[str, Any],
         metal_lock: threading.Lock,
+        pre_generate: Any = None,
     ) -> None:
         super().__init__(metal_lock=metal_lock, bridge_maxsize=_BRIDGE_MAXSIZE)
         self._model = model
         self._voice = voice
         self._extras = extras
+        self._pre_generate = pre_generate
 
     def _gen_factory(self):
+        if self._pre_generate is not None:
+            # Runs on the worker thread with the Metal lock held (phonon-9v: select the
+            # voice's conditioning vector before this utterance).
+            self._pre_generate()
         kwargs: dict[str, Any] = {}
         if self._voice is not None:
             kwargs["voice"] = self._voice
@@ -461,6 +539,11 @@ class PhononBackend:
         self._metal_lock = threading.Lock()
         # Advertised name -> absolute local .safetensors path (None = default voice).
         self._voice_paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
+        # phonon-9v only: advertised slug -> row of ``_voice_vectors``; the model's cached
+        # conditioning (``_base_cond``) plus that row is set before each utterance.
+        self._voice_index: dict[str, int] = {}
+        self._voice_vectors: Any = None
+        self._base_cond: Any = None
         self._languages: list[str] = list(_STATIC_LANGUAGES)
 
     # -- startup ----------------------------------------------------------------
@@ -495,7 +578,27 @@ class PhononBackend:
                 _REVISION_PINS[DEFAULT_PHONON_MODEL],
             )
 
-        self._loaded_model = await loop.run_in_executor(None, lambda: _load_model(local_path))
+        if pin is not None and pin[0] in _NONCOMMERCIAL_REPOS:
+            logger.warning("phonon: %s weights are CC-BY-NC-4.0 (non-commercial use only)", pin[0])
+        if pin is not None and pin[0] in _UNLICENSED_REPOS:
+            logger.warning(
+                "phonon: %s declares no license on its model card; check the terms before "
+                "any commercial use",
+                pin[0],
+            )
+        if phonon_compat.compat_dir(local_path):
+            compat_path = await loop.run_in_executor(
+                None, lambda: _compat_dir_for(local_path, pin[1] if pin else "unpinned")
+            )
+            logger.info("phonon: loading through the small-model compat shim (%s)", compat_path)
+            self._loaded_model = await loop.run_in_executor(
+                None, lambda: _load_model_compat(compat_path)
+            )
+            await loop.run_in_executor(
+                None, lambda: self._init_voice_table(local_path, compat_path)
+            )
+        else:
+            self._loaded_model = await loop.run_in_executor(None, lambda: _load_model(local_path))
         rate = getattr(self._loaded_model, "sample_rate", None)
         if not rate:
             raise RuntimeError(
@@ -543,6 +646,16 @@ class PhononBackend:
         Unknown / unfetchable / unusable names are skipped with a warning (never
         fatal, never substituted)."""
         paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
+        if self._voice_index:
+            return {slug: None for slug in self._voice_index}
+        if self._model_id_is_small():
+            if self._enabled_voices:
+                logger.info(
+                    "phonon: %s ignored for %s (only the shipped default voice is advertised)",
+                    VOICES_ENV,
+                    self._model_id,
+                )
+            return paths
         resolved, unknown = phonon_voices.resolve_enabled(self._enabled_voices)
         for name in unknown:
             if name == phonon_voices.DEFAULT_VOICE:
@@ -593,6 +706,42 @@ class PhononBackend:
             paths[slug] = path
         return paths
 
+    def _init_voice_table(self, snapshot: str, compat_path: str) -> None:
+        """``phonon-9v``: map each advertised slug to its row in the per-voice conditioning
+        array (the index of its ``voice_name`` value in the repo's table) and cache the
+        model's base conditioning. A no-op for a config without a ``voice_name`` table."""
+        import json
+
+        with open(os.path.join(snapshot, "config.json"), encoding="utf-8") as fh:
+            ids = phonon_compat.voice_ids(json.load(fh))
+        if ids is None:
+            return
+        index: dict[str, int] = {}
+        for slug, value in _NINE_VOICES:
+            if value not in ids:
+                raise RuntimeError(
+                    f"phonon: voice {slug!r} ({value}) is not in the model's voice table; "
+                    "the repo changed under the pin?"
+                )
+            index[slug] = ids.index(value)
+        vectors = phonon_compat.load_voice_vectors(compat_path)
+        flow = self._loaded_model.flow_lm
+        flow.cache_conditioning()
+        self._voice_vectors = vectors
+        self._base_cond = flow._conditioning_embedding
+        self._voice_index = index
+
+    def _apply_voice(self, slug: str) -> None:
+        """Set the conditioning for ``slug`` (caller holds the Metal lock)."""
+        flow = self._loaded_model.flow_lm
+        flow._conditioning_embedding = (
+            self._base_cond + self._voice_vectors[self._voice_index[slug]]
+        )
+
+    def _model_id_is_small(self) -> bool:
+        pin, _bits = _resolve_pin(self._model_id)
+        return pin is not None and pin[0] in _SMALL_REPOS
+
     def _fetch_voice(self, slug: str, filename: str) -> str | None:
         repo, rev = phonon_voices.VOICES_REPO, phonon_voices.VOICES_REPO_SHA
         try:
@@ -609,6 +758,8 @@ class PhononBackend:
     def _warmup(self) -> None:
         try:
             with self._metal_lock:
+                if self._voice_index:
+                    self._apply_voice(_NINE_VOICES[0][0])
                 for _ in self._loaded_model.generate(
                     "Hello there.",
                     stream=True,
@@ -650,8 +801,15 @@ class PhononBackend:
         # Only advertised names map; anything else (hf:// URL, path, bare/unknown
         # name, a catalog slug that was not enabled) is rejected here as defence in
         # depth behind ``server._validate_voice``.
-        if voice is None or voice == phonon_voices.DEFAULT_VOICE:
+        pre_generate = None
+        if self._voice_index:
+            slug = _NINE_VOICES[0][0] if voice is None else voice
+            if slug not in self._voice_index:
+                raise ValueError(f"phonon: unknown voice {voice!r}")
             voice_arg: str | None = None
+            pre_generate = lambda: self._apply_voice(slug)  # noqa: E731
+        elif voice is None or voice == phonon_voices.DEFAULT_VOICE:
+            voice_arg = None
         elif voice in self._voice_paths:
             voice_arg = self._voice_paths[voice]
         else:
@@ -662,6 +820,7 @@ class PhononBackend:
             voice=voice_arg,
             extras=effective,
             metal_lock=self._metal_lock,
+            pre_generate=pre_generate,
         )
 
     async def close(self) -> None:
@@ -685,6 +844,8 @@ def prefetch_specs(model: str | None) -> list:
         # Unpinned: ``start()`` hands the id straight to mlx-audio's ``load()``.
         specs = model_specs(model_id, DEFAULT_PHONON_MODEL)
     resolved, _unknown = phonon_voices.resolve_enabled(_enabled_from_env())
+    if pin is not None and pin[0] in _SMALL_REPOS:
+        resolved = []  # default voice only (shipped in the model repo)
     if resolved:
         specs.append(
             SnapshotSpec(
