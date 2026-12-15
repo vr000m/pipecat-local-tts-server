@@ -132,7 +132,8 @@ def voice_ids(config: dict[str, Any]) -> list[str] | None:
     ``None`` when the config has no such conditioner."""
     for cond in config.get("conditioners") or []:
         if isinstance(cond, dict) and cond.get("name") == VOICE_CONDITIONER:
-            values = (cond.get("lut") or {}).get("possible_values")
+            lut = cond.get("lut")
+            values = lut.get("possible_values") if isinstance(lut, dict) else None
             if isinstance(values, list) and values:
                 return [str(v) for v in values]
     return None
@@ -159,7 +160,11 @@ def rewrite_config(config: dict[str, Any]) -> dict[str, Any]:
     if not needs_compat(out):
         return out
     if voice_ids(out) is not None:
-        out["conditioners"] = [c for c in out["conditioners"] if c.get("name") != VOICE_CONDITIONER]
+        out["conditioners"] = [
+            c
+            for c in out["conditioners"]
+            if not (isinstance(c, dict) and c.get("name") == VOICE_CONDITIONER)
+        ]
         fuser = out.get("fuser")
         if isinstance(fuser, dict) and isinstance(fuser.get("sum"), list):
             fuser["sum"] = [n for n in fuser["sum"] if n != VOICE_CONDITIONER]
@@ -218,11 +223,13 @@ def snapshot_needs_compat(snapshot: str) -> bool:
     """Whether the snapshot at ``snapshot`` has a config that needs the compat path. ``False``
     when it has no readable JSON config (mlx-audio's loader reports that). ``ValueError`` when
     ``config.json`` exists but is not a regular file: mlx-audio would reopen it blocking and
-    hang startup (this runs on the event loop)."""
+    hang startup (this runs on the event loop). A JSON config that is not an object is no
+    readable config either: ``False``."""
     try:
-        return needs_compat(read_config(snapshot))
+        cfg = read_config(snapshot)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return False
+    return isinstance(cfg, dict) and needs_compat(cfg)
 
 
 def _norm(name: str) -> str:
@@ -561,6 +568,8 @@ def _checked_snapshot(snapshot: str) -> tuple[dict[str, Any], dict[str, str]]:
         cfg = read_config(snapshot)
     except FileNotFoundError as exc:
         raise _incomplete(snapshot, [CONFIG_FILE]) from exc
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{snapshot}/{CONFIG_FILE} is not a JSON object; refusing to build a view")
     names = _snapshot_links(cfg, snapshot)
     files = loader_files(cfg, snapshot)
     missing = [f for f in files if not os.path.isfile(os.path.join(snapshot, f))]

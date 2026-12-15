@@ -563,7 +563,15 @@ def _voice_table(model: Any, view: str) -> tuple[dict[str, int], Any, Any] | Non
             )
     flow = model.flow_lm
     flow.cache_conditioning()
-    return index, vectors, flow._conditioning_embedding
+    base = flow._conditioning_embedding
+    if base is None:
+        # Warmup only logs: without a base there is nothing to add a voice vector to, and
+        # every utterance would fail instead of start().
+        raise RuntimeError(
+            "phonon: the model has no base conditioning to add a voice vector to "
+            "(mlx-audio changed?)"
+        )
+    return index, vectors, base
 
 
 def _download_voice(
@@ -915,15 +923,15 @@ class PhononBackend:
         fatal, never substituted). A voice-table model (``voice_index``) advertises its
         table; one loaded through the compat shim only its default voice."""
         paths: dict[str, str | None] = {phonon_voices.DEFAULT_VOICE: None}
+        if compat_loaded and self._enabled_voices:
+            logger.info(
+                "phonon: %s ignored for %s (only the model's own voices are advertised)",
+                VOICES_ENV,
+                self._model_id,
+            )
         if voice_index:
             return {slug: None for slug in voice_index}
         if compat_loaded:
-            if self._enabled_voices:
-                logger.info(
-                    "phonon: %s ignored for %s (only the shipped default voice is advertised)",
-                    VOICES_ENV,
-                    self._model_id,
-                )
             return paths
         resolved, unknown = phonon_voices.resolve_enabled(self._enabled_voices)
         for name in unknown:
@@ -974,11 +982,6 @@ class PhononBackend:
                 )
             paths[slug] = path
         return paths
-
-    def _apply_voice(self, slug: str) -> None:
-        """Set the conditioning for ``slug`` (caller holds the Metal lock)."""
-        table = (self._voice_index, self._voice_vectors, self._base_cond)
-        _select_voice(self._loaded_model, table, slug)
 
     def _fetch_voice(self, slug: str, filename: str) -> str | None:
         repo, rev = phonon_voices.VOICES_REPO, phonon_voices.VOICES_REPO_SHA
@@ -1034,7 +1037,8 @@ class PhononBackend:
         language: str | None = None,
         extras: dict | None = None,
     ) -> TTSStream:
-        if self._loaded_model is None:
+        model = self._loaded_model
+        if model is None:
             raise RuntimeError("phonon: open_stream() called before start()")
         # Only advertised names map; anything else (hf:// URL, path, bare/unknown
         # name, a catalog slug that was not enabled) is rejected here as defence in
@@ -1045,7 +1049,10 @@ class PhononBackend:
             if slug not in self._voice_index:
                 raise ValueError(f"phonon: unknown voice {voice!r}")
             voice_arg: str | None = None
-            pre_generate = lambda: self._apply_voice(slug)  # noqa: E731
+            # The model and voice table of THIS stream, read now: a close() or a later start()
+            # must not swap them under a worker that has not yet taken the Metal lock.
+            table = (self._voice_index, self._voice_vectors, self._base_cond)
+            pre_generate = lambda: _select_voice(model, table, slug)  # noqa: E731
         elif voice is None or voice == phonon_voices.DEFAULT_VOICE:
             voice_arg = None
         elif voice in self._voice_paths:
@@ -1054,7 +1061,7 @@ class PhononBackend:
             raise ValueError(f"phonon: unknown voice {voice!r}")
         effective = merge_extras(_EXTRA_COERCERS, extras)
         return _PhononStream(
-            model=self._loaded_model,
+            model=model,
             voice=voice_arg,
             extras=effective,
             metal_lock=self._metal_lock,

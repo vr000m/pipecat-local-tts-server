@@ -138,6 +138,30 @@ def test_snapshot_needs_compat_detects_the_snapshot_config(tmp_path):
     assert not PC.snapshot_needs_compat(str(bad))
 
 
+def test_a_config_that_is_not_a_json_object_is_no_config_not_a_crash(tmp_path):
+    """A JSON list / string in ``config.json`` is parseable but not a config: the probes answer
+    ``False`` / ``None`` instead of raising ``AttributeError``, and a build refuses it."""
+    snap = tmp_path / "s"
+    snap.mkdir()
+    (snap / "config.json").write_text("[]")
+    assert PC.snapshot_needs_compat(str(snap)) is False
+    assert PH._needs_view(str(snap)) is False
+    assert PH._view_refusal(str(snap)) is None
+    assert PH.prefetch_check_extra(str(snap)) == {}
+    with pytest.raises(ValueError, match="not a JSON object"):
+        PC.check_snapshot(str(snap))
+
+
+def test_a_malformed_conditioner_entry_does_not_break_the_voice_table_probes():
+    junk_lut = {"conditioners": ["junk", {"name": PC.VOICE_CONDITIONER, "lut": "x"}]}
+    assert PC.voice_ids(junk_lut) is None
+    table = {
+        "conditioners": ["junk", {"name": PC.VOICE_CONDITIONER, "lut": {"possible_values": ["a"]}}]
+    }
+    assert PC.voice_ids(table) == ["a"]
+    assert PC.rewrite_config(table)["conditioners"] == ["junk"]
+
+
 def test_build_pinned_view_symlinks_files_and_rewrites_only_config(tmp_path):
     snap = _snapshot(tmp_path, _small_cfg())
     dest = tmp_path / "cache" / "compat-x"
@@ -732,6 +756,32 @@ async def test_nine_voice_stream_sets_the_voice_conditioning_before_generate(nin
         list(stream._gen_factory())
     expect = [100 + nine_backend._voice_index[s] for s in ("harper", "reuben", "freya")]
     assert model.seen_conditioning == expect
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_stream_keeps_the_voice_table_it_was_opened_with(nine_backend, seams):  # noqa: F811
+    """A stream opened before ``close()`` still selects its voice on its own model and table."""
+    await nine_backend.start()
+    model = seams.nine_model
+    model.seen_conditioning.clear()
+    stream = await nine_backend.open_stream(voice="harper")
+    expect = 100 + nine_backend._voice_index["harper"]
+    await nine_backend.close()
+    stream._text = "hi"
+    list(stream._gen_factory())  # must not raise on the reset backend state
+    assert model.seen_conditioning == [expect]
+
+
+@pytest.mark.asyncio
+async def test_nine_voice_start_fails_when_the_model_has_no_base_conditioning(
+    nine_backend,
+    seams,
+    monkeypatch,  # noqa: F811
+):
+    """Warmup only logs, so a missing base would otherwise fail every utterance, not start()."""
+    monkeypatch.setattr(_FlowLM, "cache_conditioning", lambda self: None)
+    with pytest.raises(RuntimeError, match="no base conditioning"):
+        await nine_backend.start()
 
 
 @pytest.mark.asyncio
