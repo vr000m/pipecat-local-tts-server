@@ -276,7 +276,7 @@ pinned like the 31M and fp only. Things to know:
     `default-voice.safetensors`. `serve`, `prefetch` and `prefetch --check` run the same
     test, and both prefetch modes report such a snapshot as `cached: false`. The build flushes every file and directory of the view to disk before the
     rename. An error while scanning or flushing fails the build, for example `EIO` or
-    `ENOSPC`. Only `EINVAL`, `ENOTSUP`, `EOPNOTSUPP` and `ENOSYS` are let through: they mean
+    `ENOSPC`. Only `EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `ENOTTY` and `ENODEV` are let through: they mean
     the filesystem cannot flush. After the rename the parent directory is flushed too, best
     effort; a failure there is ignored. A directory at that name is therefore complete and
     is reused as is; a failed or interrupted build publishes nothing. Nothing ever
@@ -293,7 +293,8 @@ pinned like the 31M and fp only. Things to know:
     expanded first, as mlx-audio does) may be edited at any time, so its view is never cached:
     each `serve` process builds a private view in a hidden `.compat-local.tmp-<pid>-<ns>` dir,
     uses it while it runs and removes it on shutdown, at exit, or when its start fails or is
-    cancelled. A start cancelled mid-build, mid-load or mid-warmup removes the dir once
+    cancelled. If the supervisor quits while a start is loading, the process exits at once and
+    the dir stays until a later start sweeps it. A start cancelled mid-build, mid-load or mid-warmup removes the dir once
     the last startup thread using it ends; no further `close()` is needed. A second start
     without `close()` removes the first start's view. Every dir a view build or a
     quantization creates has mode `0700`, whatever the umask. `prefetch` builds nothing for it. Editing a linked file in place while a server runs is the operator's

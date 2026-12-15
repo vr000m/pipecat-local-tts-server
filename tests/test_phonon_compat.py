@@ -458,6 +458,68 @@ def test_snapshot_download_adds_a_hint_for_gated_repos(monkeypatch):
     assert isinstance(ei.value.__cause__, GatedRepoError)
 
 
+def test_snapshot_download_hints_for_a_subclass_of_the_gated_error(monkeypatch):
+    class GatedRepoError(Exception):
+        pass
+
+    class _Subclass(GatedRepoError):
+        pass
+
+    def boom(*_a, **_k):
+        raise _Subclass("401 Client Error")
+
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=boom)
+    )
+    with pytest.raises(RuntimeError, match=r"gated.*hf auth login"):
+        PH._snapshot_download(PH.PHONON_8M_MODEL, "a" * 40)
+
+
+@pytest.mark.asyncio
+async def test_the_pinned_fp_snapshot_path_is_guarded_like_every_other_loader_path(
+    tmp_path, monkeypatch
+):
+    """A Hugging Face cache under a dir with '@' would make mlx-audio split the default-voice
+    path there: refuse at start, not at the first request."""
+    snap = tmp_path / "hf@cache" / "snapshots" / ("a" * 40)
+    snap.mkdir(parents=True)
+    monkeypatch.setattr(PH, "_snapshot_download", lambda repo, sha: str(snap))
+
+    def reached(path):
+        raise AssertionError("the model was loaded from a path mlx-audio cannot use")
+
+    monkeypatch.setattr(PH, "_load_model", reached)
+    with pytest.raises(RuntimeError, match=r"model snapshot path.*'@'"):
+        await PH.PhononBackend().start()
+
+
+def test_prefetch_specs_does_not_raise_for_an_unreadable_local_config(tmp_path):
+    """``_view_refusal`` owns the verdict for a config that is not a regular file."""
+    model = tmp_path / "local"
+    model.mkdir()
+    os.mkfifo(model / "config.json")
+    assert PH.prefetch_specs(str(model)) == []  # a local dir has nothing to download
+    assert PH._view_refusal(str(model)) is not None
+
+
+def test_a_voice_conditioner_with_unexpected_tensors_is_refused(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    snap = _nine_snapshot_dir(tmp_path)
+    key = "flow_lm.condition_provider.conditioners.voice_name."
+    mx.save_safetensors(
+        str(snap / "model.safetensors"),
+        {
+            key + "embed.weight": mx.ones((10, 4)),
+            key + "output_proj.weight": mx.ones((_D_MODEL, 4)),
+            key + "output_proj.bias": mx.ones((_D_MODEL,)),  # would offset every voice
+        },
+    )
+    dest = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"unexpected tensors.*output_proj\.bias"):
+        PC.build_pinned_view(str(snap), str(dest))
+    assert not dest.exists()
+
+
 def test_snapshot_download_passes_other_errors_through(monkeypatch):
     def boom(*_a, **_k):
         raise ConnectionError("offline")
@@ -1946,6 +2008,8 @@ _FSYNC_ERRORS = [
     (errno.ENOTSUP, False),
     (errno.EOPNOTSUPP, False),
     (errno.ENOSYS, False),
+    (errno.ENOTTY, False),
+    (errno.ENODEV, False),
     (errno.EIO, True),
     (errno.ENOSPC, True),
     (errno.EROFS, True),

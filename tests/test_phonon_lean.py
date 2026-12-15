@@ -122,6 +122,7 @@ class Seams:
 
     def __init__(self, tmp_path: Path) -> None:
         self.tmp = tmp_path
+        self.snapshot_root = tmp_path  # the model snapshot stays put when a test moves ``tmp``
         self.snapshot_calls: list[tuple[tuple, dict]] = []
         self.load_calls: list[Any] = []
         self.voice_calls: list[dict] = []  # {id, local_only}
@@ -146,7 +147,7 @@ class Seams:
         self.snapshot_calls.append((args, kwargs))
         if self.snapshot_exc:
             raise self.snapshot_exc
-        d = self.tmp / "snapshot"
+        d = self.snapshot_root / "snapshot"
         d.mkdir(exist_ok=True)
         return str(d)
 

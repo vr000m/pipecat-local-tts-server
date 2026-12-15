@@ -125,6 +125,10 @@ TOKENIZER_NAMES = ("tokenizer.model", "tokenizer.json")
 SHADOWING_DIRS = ("voices", "embeddings")
 DEFAULT_VOICE_FILE = "default-voice.safetensors"
 _VOICE_KEY_PREFIX = f"flow_lm.condition_provider.conditioners.{VOICE_CONDITIONER}."
+# The tensors under that prefix in the 9v checkpoint; only these two feed the voice vectors.
+_VOICE_KEYS_KNOWN = frozenset(
+    _VOICE_KEY_PREFIX + n for n in ("embed.weight", "output_proj.weight", "learnt_padding")
+)
 
 
 def voice_ids(config: dict[str, Any]) -> list[str] | None:
@@ -502,7 +506,9 @@ def _incomplete(snapshot: str, missing: list[str]) -> ValueError:
 
 # Errnos that mean "this filesystem / file kind cannot flush", not "the data did not reach the
 # disk": only these are ignored by ``fsync_path``.
-_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
+_FSYNC_UNSUPPORTED = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOTTY, errno.ENODEV}
+)
 
 
 def fsync_path(path: str | Path) -> None:
@@ -685,6 +691,12 @@ def _split_voice_weights(
     import mlx.core as mx  # type: ignore
 
     weights = mx.load(src)
+    extra = sorted(
+        k for k in weights if k.startswith(_VOICE_KEY_PREFIX) and k not in _VOICE_KEYS_KNOWN
+    )
+    if extra:
+        # Dropped below and folded into nothing: a bias or a new tensor would offset every voice.
+        raise ValueError(f"phonon: unexpected tensors in the voice conditioner: {extra}")
     embed = weights[_VOICE_KEY_PREFIX + "embed.weight"]
     _require_voice_rows(int(embed.shape[0]), n_voices)
     proj = weights[_VOICE_KEY_PREFIX + "output_proj.weight"]

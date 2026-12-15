@@ -260,11 +260,11 @@ def _snapshot_download(repo_id: str, revision: str) -> str:
     try:
         return str(snapshot_download(repo_id, revision=revision, allow_patterns=ALLOW_PATTERNS))
     except Exception as exc:  # noqa: BLE001 - re-raised with a hint for gated repos
-        if type(exc).__name__ == "GatedRepoError":
+        if any(cls.__name__ == "GatedRepoError" for cls in type(exc).__mro__):
             raise RuntimeError(
                 f"phonon: {repo_id} is a gated Hugging Face repo: accept its terms on the "
                 "model page and log in with that account (`hf auth login`, or set HF_TOKEN) "
-                f"before starting the server or running prefetch ({exc})"
+                f"before starting the server ({exc})"
             ) from exc
         raise
 
@@ -867,8 +867,10 @@ class PhononBackend:
             model = await loop.run_in_executor(None, held, lambda: _load_model_compat(view))
             table = await loop.run_in_executor(None, held, lambda: _voice_table(model, view))
         else:
-            if pin is None:  # a user-supplied path loaded as given (a pinned one is a cache dir)
+            if pin is None:  # a user-supplied path loaded as given
                 _require_loader_path(local_path, "the model path", _FIX_LOCAL)
+            elif bits is None:  # the fp snapshot dir, inside the Hugging Face cache
+                _require_loader_path(local_path, "the model snapshot path", _FIX_HF)
             model = await loop.run_in_executor(None, lambda: _load_model(local_path))
         rate = getattr(model, "sample_rate", None)
         if not rate:
@@ -1092,7 +1094,11 @@ def prefetch_specs(model: str | None) -> list:
         # Unpinned: ``start()`` hands the id straight to mlx-audio's ``load()``.
         specs = model_specs(model_id, DEFAULT_PHONON_MODEL)
     resolved, _unknown = phonon_voices.resolve_enabled(_enabled_from_env())
-    if _needs_view(model_id):
+    try:
+        needs_view = _needs_view(model_id)
+    except (OSError, ValueError):  # an unreadable config: ``_view_refusal`` reports it
+        needs_view = False
+    if needs_view:
         # Default voice only (shipped in the model repo), as ``start()`` advertises for a
         # model it loads through a compat view.
         resolved = []
