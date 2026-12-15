@@ -61,7 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Suite unchanged (807 passed for the bump alone, before the Phonon additions); live
+- **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Test suite unchanged by the bump alone; live
   RTF/TTFB A/B on the same machine shows kokoro, pocket_tts, phonon and qwen3_tts no slower
   (kokoro RTF 0.04 -> 0.03, qwen3_tts RTF 0.55 -> 0.47 and TTFB 0.24 -> 0.21 s). voxtral_tts and fish_tts were
   measured on 0.6.11 only, against their documented baselines. `dia` is the one

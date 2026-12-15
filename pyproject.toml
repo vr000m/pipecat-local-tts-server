@@ -50,9 +50,9 @@ client = ["websockets>=13.0"]
 # Importing Kokoro pulls misaki (G2P) -> num2words/spacy/en_core_web_sm AND
 # torch, so this extra is heavy by design; keep it out of lean base.
 #
-# mlx-audio 0.6.1 imports misaki lazily (a helpful ImportError at synth time if
-# absent), so it is NOT a transitive hard dep of mlx-audio — Kokoro's G2P needs
-# it declared explicitly. ``misaki[en]`` drags in num2words/spacy/en_core_web_sm
+# mlx-audio imports misaki lazily (a helpful ImportError at synth time if
+# absent; checked on 0.6.1 and 0.6.11), so it is NOT a transitive hard dep of
+# mlx-audio — Kokoro's G2P needs it declared explicitly. ``misaki[en]`` drags in num2words/spacy/en_core_web_sm
 # AND torch, which is what makes this extra heavy (R3); keep it behind the extra.
 kokoro = ["websockets>=13.0", "mlx-audio==0.6.11", "misaki[en]"]
 # Full server install with the Voxtral TTS mlx-audio backend (Phase 5a) — the
