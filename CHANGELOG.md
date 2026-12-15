@@ -21,12 +21,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`gradium/phonon-c39ba90f.50`, `gradium/phonon-e73abf82.50`, `gradium/phonon-hda192pw.15`).
   Gated, fp only, same 45 s chunk ceiling as the 31M. 8m/15m are CC-BY-NC-4.0 with the
   `default` voice only; 9v declares no license and advertises 9 named voices (reuben,
-  sterling, russell, toby, harper, tilly, marlowe, brooklyn, freya). A loader shim
-  (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension` config, which
-  mlx-audio 0.6.11 cannot load; a gated-repo failure in `serve` now names the fix (`hf auth login`).
-  `prefetch` prebuilds their compat view (emits no new event; a failure is a `warning`, and
-  `serve` builds it instead; this includes mlx-audio not being installed where `prefetch` runs), and stale `.compat-*.tmp-*` build dirs are swept. A cached compat view is reused only while it is exactly the view of its snapshot as it is now (entry set, links, rewritten config; for `phonon-9v` also complete generated safetensors and a stamp of the source weights plus voice table), and a snapshot whose entries collide with the view's generated files, or that keeps a second top-level `*.safetensors` next to the 9v weights, is refused.
-- Phonon compat views: the pinned view's cache key now includes a hash of the snapshot path (`compat-<sha12>-<pathhash8>-...`, so two Hugging Face caches no longer rebuild one shared view), all views in a cache dir share one `.compat.lock` file, a snapshot that changes while a view is built is rebuilt before it is published, a leading `~` in `--model` is expanded before the compat check, and an `@` in the cache path fails `serve` at start with a message naming `XDG_CACHE_HOME`.
+  sterling, russell, toby, harper, tilly, marlowe, brooklyn, freya). A gated-repo failure in
+  `serve` now names the fix (`hf auth login`).
+  - A loader shim (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension`
+    config, which mlx-audio 0.6.11 cannot load. A leading `~` in `--model` is expanded before
+    the compat check.
+  - `prefetch` prebuilds the compat view (no new event; a failure, including mlx-audio not
+    being installed there, is a `warning`, and `serve` builds it instead).
+  - The view lives in `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` under a name that follows
+    the snapshot (`compat-<sha12>-<pathhash8>-...-<identity8>`), so a Hugging Face cache or
+    local snapshot that changed gets a new directory and a running server keeps the old one.
+    Superseded views are removed once they and the current view are over a day old.
+  - A cached view is reused only while it is exactly the view of its snapshot as it is now
+    (entry set, links, rewritten config; for `phonon-9v` also complete generated safetensors
+    whose tensors hold exactly their declared bytes, and a stamp of the source weights and
+    voice ids). A snapshot that changes while a view is built is rebuilt before publishing.
+    All views in a cache dir share one `.compat.lock`.
+  - `phonon-9v` maps voice names with the voice ids recorded in the view when it was built, not
+    the snapshot's current config, so editing the snapshot cannot swap two voices.
+  - A snapshot whose entries collide with the view's generated files, or that keeps a second
+    top-level `*.safetensors` next to the 9v weights, is refused. A `voices/` or `embeddings/`
+    directory in a 9v snapshot is not linked into the view (it would override the generated
+    default voice).
+  - A cache path containing `@`, `[`, `]`, `*` or `?` fails `serve` at start, and warns in
+    `prefetch`, with a message naming `XDG_CACHE_HOME` (mlx-audio mishandles these paths).
+  - The stale temp-dir sweep keeps a `.compat-*.tmp-*` or quantize build dir whose process is
+    still alive.
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
   and `phonon-9v` (fixed nine voices); it still applies to the 31M `phonon` backend only.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,

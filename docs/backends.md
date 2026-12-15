@@ -187,7 +187,8 @@ re-measurement; the earlier "≈ tens of seconds" figure was a bridge-bug artifa
 with `default` (the model's own shipped voice) always advertised, except for `phonon-9v`
 (nine named voices, no `default`); `voice_count` is
 `default` plus the enabled voices that resolved (1 when `PIPECAT_TTS_PHONON_VOICES` is
-unset). Latency/RTF: see the [profiling results](../scripts/profiling/README.md).
+unset), except `phonon-8m` / `phonon-15m` (always 1) and `phonon-9v` (always 9, whatever
+`PIPECAT_TTS_PHONON_VOICES` says). Latency/RTF: see the [profiling results](../scripts/profiling/README.md).
 
 **Keep sentences short.** mlx-audio generates per sentence and never splits inside
 one, and the model ends a sentence chunk at about 45 s of audio. Rather than return a
@@ -253,34 +254,51 @@ pinned like the 31M and fp only. Things to know:
   config, 2026-12): its `voice_name` conditioner, which mlx-audio does not implement, is what
   triggers the shim, and the Mimi section is left flat. `tts_server/backends/phonon_compat.py`
   rewrites the config into a cached view of the snapshot
-  (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha12>-<pathhash8>-mlxaudio<ver>-f<format>`,
-  where `<sha12>` is the first 12 characters of the pinned sha and `<pathhash8>` hashes the
-  resolved snapshot path, so two Hugging Face caches holding the same sha never share, and
-  rebuild, one view; an unpinned local snapshot is `compat-local-<pathhash16>-...`; a leading `~`
-  in `--model` is expanded first, as mlx-audio does). A cached view is reused only while it is
-  exactly the view of the snapshot as it is now: its directory listing equals the snapshot's
-  entries plus the files the build writes (no leftover link for an entry the snapshot dropped,
-  nothing missing), every link points at the snapshot's current file, its `config.json` is the
-  rewrite of the current source config, and, for `phonon-9v`, the generated safetensors are
-  complete (a cut-off or empty file, or a vector file with fewer rows than voices, is stale) and the
-  `.source-weights.json` stamp (size, mtime, ctime and inode of the source weights, plus a digest
-  of the voice table) matches; otherwise it is rebuilt. The build patches two mlx-audio spots
-  only while the model loads. It writes all of its own files
+  (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha12>-<pathhash8>-mlxaudio<ver>-f<format>-<identity8>`,
+  where `<sha12>` is the first 12 characters of the pinned sha, `<pathhash8>` hashes the
+  resolved snapshot path (two Hugging Face caches holding the same sha never share, and
+  rebuild, one view) and `<identity8>` hashes what the view is built from: the `config.json`
+  bytes, the snapshot's entries and where they resolve, and for `phonon-9v` the source-weights
+  stamp and voice ids. An unpinned local snapshot is `compat-local-<pathhash16>-...`; a
+  leading `~` in `--model` is expanded first, as mlx-audio does). Because the name follows the
+  snapshot, an edited snapshot gets a NEW directory and a view a running server may be reading
+  (it re-reads `default-voice.safetensors` per utterance) is never removed in place; a
+  not-current view found at the very path being published is renamed to a hidden
+  `.compat-*.old-*` name. Superseded views and those renamed-aside ones of the same key are
+  removed once both they and the current view were last modified over 24 hours ago (restart a
+  server that has run on a superseded view for longer than that). A cached view is reused only
+  while it is exactly the view of the snapshot as it is now: its directory listing equals the
+  snapshot's entries plus the files the build writes (no leftover link for an entry the
+  snapshot dropped, nothing missing), every link points at the snapshot's current file, its
+  `config.json` is the rewrite of the current source config, and, for `phonon-9v`, the
+  generated safetensors are complete (every tensor holds exactly the bytes of its declared
+  shape and dtype, so a cut-off, empty or hollow file is stale; the vector file is float32
+  `[voices, d_model]`) and the `.source-weights.json` stamp (size, mtime, ctime and inode of the
+  source weights, plus the ordered voice ids) matches; otherwise it is rebuilt. The build
+  patches two mlx-audio spots only while the model loads. It writes all of its own files
   into a fresh temp dir before linking any snapshot entry, re-checks the finished temp view
   against the snapshot right before publishing (a snapshot that changed mid-build is rebuilt
-  once, never published), then swaps it in under ONE lock file per cache dir (`.compat.lock`,
-  kept), so it never writes through a snapshot symlink or into the Hugging
+  once, never published), then renames it into place under ONE lock file per cache dir
+  (`.compat.lock`, kept), so it never writes through a snapshot symlink or into the Hugging
   Face blobs. A hostile or ambiguous snapshot fails the build (`ValueError`, so `serve` fails
   loudly): a `weights_name` that is not a plain `*.safetensors` basename or collides with a
   generated file, a snapshot entry whose name equals a generated one ignoring case and
   Unicode normalisation (`.source-weights.json`, `Default-Voice.safetensors`, `cond`, ...), or,
   for `phonon-9v`, any top-level `*.safetensors` besides the weights file (mlx-audio merges every
-  one in the dir, which would bring the `voice_name` tensors back). A cache root whose path
-  contains `@` (`XDG_CACHE_HOME=/Volumes/x@y/cache`) fails `serve` at start with a message naming
-  `XDG_CACHE_HOME`: mlx-audio 0.6.11 decides whether the view's `default-voice.safetensors` is a
-  `.safetensors` file by looking before the first `@`, so every utterance would otherwise fail
-  while warmup only logs. The same stale-temp sweep that covers
-  quantize builds also removes abandoned `.compat-*.tmp-*` build dirs. The weight load stays strict, so a
+  one in the dir, which would bring the `voice_name` tensors back). For `phonon-9v` a
+  snapshot's `voices/` and `embeddings/` directories (any case) are not linked: mlx-audio looks
+  a `default` voice up there before the generated `default-voice.safetensors`, so one would
+  replace the empty prompt for all nine voices. `serve` reads the voice ids from the view's
+  stamp, never from the live snapshot config, so editing the snapshot after the build cannot
+  pair a name with another voice's vector. A cache root whose path contains `@` or a glob
+  character (`[`, `]`, `*`, `?`; `XDG_CACHE_HOME=/Volumes/x@y/cache`) fails `serve` at start with a
+  message naming `XDG_CACHE_HOME` (`prefetch` reports the same as a `warning` event): mlx-audio
+  0.6.11 decides whether the view's `default-voice.safetensors` is a `.safetensors` file by
+  looking before the first `@`, so every utterance would otherwise fail while warmup only logs,
+  and it finds the weights with `glob` on the unescaped path, so `serve` would report missing
+  weights although `prefetch` built the view. The stale-temp sweep that covers
+  quantize builds also removes abandoned `.compat-*.tmp-*` build dirs, but skips a dir whose
+  process (the pid in its name) is still alive. The weight load stays strict, so a
   future mlx-audio change fails loudly instead of loading wrong. Remove the shim once mlx-audio
   supports the config.
 - **`phonon-9v` has 9 built-in voices instead.** Its voice is a lookup table (not a speaker

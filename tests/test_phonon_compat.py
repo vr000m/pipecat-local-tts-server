@@ -26,7 +26,7 @@ import pytest
 from tts_server.backends import phonon as PH
 from tts_server.backends import phonon_compat as PC
 
-from .test_phonon_lean import _LOGGER, Seams, _ChunkSpyModel, seams  # noqa: F401
+from .test_phonon_lean import _LOGGER, Seams, _ChunkSpyModel, _dead_pid, seams  # noqa: F401
 
 _MIMI_SMALL = {
     "channels": 1,
@@ -117,7 +117,7 @@ def _snapshot(tmp_path: Path, cfg: dict) -> Path:
 
 
 def _ls(parent: Path) -> list[str]:
-    """Directory names under ``parent`` ignoring the per-view ``.lock`` files (never removed)."""
+    """Directory names under ``parent`` ignoring the shared ``.compat.lock`` file (never removed)."""
     return sorted(p.name for p in parent.iterdir() if not p.name.endswith(".lock"))
 
 
@@ -206,30 +206,61 @@ def test_build_compat_dir_failure_leaves_no_dir(tmp_path):
     assert _ls(dest.parent) == []
 
 
-def test_build_compat_dir_does_not_return_a_stale_view_it_failed_to_clear(tmp_path, monkeypatch):
-    """If clearing a stale ``dest`` leaves it partly present, the rename onto it fails; that
-    is not a lost race, so the stale view must not be returned (nor the fresh build lost
-    silently)."""
-    first = _snapshot(tmp_path, _small_cfg())
-    dest = tmp_path / "cache" / "compat-stuck"
-    PC.build_compat_dir(str(first), str(dest))
+def _other_snapshot(tmp_path: Path) -> Path:
     other = tmp_path / "other"
     other.mkdir()
     (other / "config.json").write_text(json.dumps(_small_cfg()))
     (other / "model.safetensors").write_bytes(b"other-weights")
     (other / "default-voice.safetensors").write_bytes(b"v")
+    return other
+
+
+def test_a_stale_view_at_the_published_path_is_moved_aside_never_removed(tmp_path, monkeypatch):
+    """A server may be loading from (or re-reading ``default-voice.safetensors`` of) the old
+    view: rebuilding at the same path renames it aside in one step, it is never ``rmtree``d."""
+    first = _snapshot(tmp_path, _small_cfg())
+    dest = tmp_path / "cache" / "compat-same"
+    PC.build_compat_dir(str(first), str(dest))
     real_rmtree = PC.shutil.rmtree
+    removed: list[str] = []
 
-    def stuck(path, *a, **k):
-        if Path(path) != dest:
-            real_rmtree(path, *a, **k)
+    def spy(path, *a, **k):
+        removed.append(Path(path).name)
+        real_rmtree(path, *a, **k)
 
-    monkeypatch.setattr(PC.shutil, "rmtree", stuck)
+    monkeypatch.setattr(PC.shutil, "rmtree", spy)
+    other = _other_snapshot(tmp_path)
+    PC.build_compat_dir(str(other), str(dest))
+    assert (dest / "model.safetensors").read_bytes() == b"other-weights"
+    (aside,) = [p for p in dest.parent.iterdir() if PC.ASIDE_NAME_RE.fullmatch(p.name)]
+    assert os.path.realpath(aside / "model.safetensors") == os.path.realpath(
+        first / "model.safetensors"
+    )  # the old view is intact, just renamed
+    assert "compat-same" not in removed and aside.name not in removed
+
+
+def test_build_compat_dir_does_not_return_a_stale_view_it_failed_to_move_aside(
+    tmp_path, monkeypatch
+):
+    """If the stale view cannot be moved aside, the build fails: the stale view is never
+    handed back as a view of the new snapshot, and is left exactly as it was."""
+    first = _snapshot(tmp_path, _small_cfg())
+    dest = tmp_path / "cache" / "compat-stuck"
+    PC.build_compat_dir(str(first), str(dest))
+    other = _other_snapshot(tmp_path)
+    real_rename = os.rename
+
+    def stuck(src, dst, *a, **k):
+        if Path(src) == dest:
+            raise PermissionError("cannot move")
+        return real_rename(src, dst, *a, **k)
+
+    monkeypatch.setattr(PC.os, "rename", stuck)
     with pytest.raises(OSError):
         PC.build_compat_dir(str(other), str(dest))
     assert os.path.realpath(dest / "model.safetensors") == os.path.realpath(
         first / "model.safetensors"
-    )  # untouched, and never handed back as a view of ``other``
+    )
     assert _ls(dest.parent) == ["compat-stuck"]  # temp build cleaned up
 
 
@@ -465,9 +496,12 @@ def test_compat_dir_for_sweeps_stale_temp_dirs_only(tmp_path, monkeypatch):
     snap = _prefetch_snapshot(tmp_path, monkeypatch)
     parent = tmp_path / "xdg" / "pipecat-tts-server" / "phonon"
     parent.mkdir(parents=True)
-    # Named by the helper the builders use, so a rename there cannot silently stop the sweep.
-    stale = PC.tmp_sibling(parent / "compat-abc-mlxaudio0-f1")
+    # Named by the helper the builders use (so a rename there cannot silently stop the sweep),
+    # with a dead builder pid: our own pid would be a live build, which is never swept.
     fresh = PC.tmp_sibling(parent / "compat-def-mlxaudio0-f1")
+    stale = parent / fresh.name.replace(f".tmp-{os.getpid()}-", f".tmp-{_dead_pid()}-").replace(
+        "def", "abc"
+    )
     assert PH._STALE_TMP_RE.fullmatch(stale.name) and PH._STALE_TMP_RE is PC.TMP_NAME_RE
     for d in (stale, fresh):
         d.mkdir()
@@ -566,7 +600,7 @@ def test_build_compat_dir_splits_the_voice_weights(tmp_path):
     import numpy as np
 
     snap = _nine_snapshot_dir(tmp_path)
-    n, dm, vd = 9, 6, 4
+    n, dm, vd = 9, _D_MODEL, 4
     embed = np.arange(10 * vd, dtype=np.float32).reshape(10, vd) / 10
     proj = np.arange(dm * vd, dtype=np.float32).reshape(dm, vd) / 7
     key = "flow_lm.condition_provider.conditioners.voice_name."
@@ -610,14 +644,14 @@ def _nine_snapshot_dir(tmp_path: Path) -> Path:
     return snap
 
 
-def _st_bytes(tensors: dict[str, tuple[list[int], bytes]]) -> bytes:
-    """A structurally valid safetensors file (U8 tensors): what the generated outputs of the
-    real split look like to ``_safetensors_header``, without mlx."""
+def _st_bytes(tensors: dict[str, tuple[list[int], bytes]], dtype: str = "U8") -> bytes:
+    """A structurally valid safetensors file (one ``dtype`` throughout, U8 unless given): what
+    the generated outputs of the real split look like to ``_safetensors_header``, without mlx."""
     header: dict = {}
     data = b""
     for name, (shape, payload) in tensors.items():
         header[name] = {
-            "dtype": "U8",
+            "dtype": dtype,
             "shape": shape,
             "data_offsets": [len(data), len(data) + len(payload)],
         }
@@ -631,12 +665,15 @@ def _fake_weights(src: bytes) -> bytes:
     return _st_bytes({"flow_lm.other": ([len(src)], src)})
 
 
+_D_MODEL = 256  # ``_nine_cfg()["flow_lm"]["d_model"]``
+
+
 def _write_split_outputs(dest: Path, weights_name: str, n_voices: int, src: bytes) -> None:
     (dest / weights_name).write_bytes(_fake_weights(src))
     (dest / "default-voice.safetensors").write_bytes(_st_bytes({"speaker_wavs": ([1, 4, 0], b"")}))
     (dest / "cond").mkdir()
     (dest / PC.VOICE_VECTORS_FILE).write_bytes(
-        _st_bytes({"voices": ([n_voices, 2], bytes(n_voices * 2))})
+        _st_bytes({"voices": ([n_voices, _D_MODEL], bytes(n_voices * _D_MODEL * 4))}, dtype="F32")
     )
 
 
@@ -706,7 +743,7 @@ def test_voice_table_view_follows_the_source_weights(tmp_path, monkeypatch, chan
         "mtime_ns": st.st_mtime_ns,
         "ctime_ns": st.st_ctime_ns,
         "ino": st.st_ino,
-        "voices": PC._voices_digest(_TABLE_IDS),
+        "voice_ids": _TABLE_IDS,
     }
     assert (dest / "model.safetensors").read_bytes() == _fake_weights(weights.read_bytes())
 
@@ -720,9 +757,11 @@ def test_unpinned_voice_table_snapshot_rebuilds_after_an_in_place_weights_change
     first = PH._compat_dir_for(str(snap), None)
     assert PH._compat_dir_for(str(snap), None) == first and len(calls) == 1
     _set_weights(snap / "model.safetensors", b"new-weights")
-    assert PH._compat_dir_for(str(snap), None) == first  # same key (path), new contents
+    second = PH._compat_dir_for(str(snap), None)
+    assert second != first  # same path key, new identity: a NEW dir; the old one is left alone
     assert len(calls) == 2
-    assert (Path(first) / "model.safetensors").read_bytes() == _fake_weights(b"new-weights")
+    assert (Path(second) / "model.safetensors").read_bytes() == _fake_weights(b"new-weights")
+    assert (Path(first) / "model.safetensors").read_bytes() == _fake_weights(b"w1")
 
 
 def test_non_voice_table_view_needs_no_weights_stamp(tmp_path):
@@ -825,7 +864,11 @@ def nine_backend(seams, tmp_path, monkeypatch):  # noqa: F811
     # One vector per table position: 0, 1, 2, ... so base + vec[i] == 100 + i.
     monkeypatch.setattr(PC, "load_voice_vectors", lambda path: list(range(9)))
     # The real build needs mlx to split the weights; here only the config rewrite matters.
-    monkeypatch.setattr(PH, "_compat_dir_for", lambda snapshot, sha: str(tmp_path / "compat"))
+    view = tmp_path / "compat"
+    view.mkdir()
+    # What the build records: the voice table the vectors were split for.
+    (view / PC.SOURCE_STAMP_FILE).write_text(json.dumps({"voice_ids": _TABLE_IDS}))
+    monkeypatch.setattr(PH, "_compat_dir_for", lambda snapshot, sha: str(view))
     seams.nine_model = model
     return PH.PhononBackend(model="phonon-9v")
 
@@ -1557,7 +1600,7 @@ def test_a_pinned_key_includes_a_hash_of_the_snapshot_path(tmp_path, monkeypatch
         d.mkdir(parents=True)
         (d / "config.json").write_text(json.dumps(_small_cfg()))
     dest_a, dest_b = PH._compat_dest(str(a), sha), PH._compat_dest(str(b), sha)
-    pattern = rf"compat-{sha[:12]}-[0-9a-f]{{8}}-mlxaudio.+-f{PC.COMPAT_FORMAT}"
+    pattern = rf"compat-{sha[:12]}-[0-9a-f]{{8}}-mlxaudio.+-f{PC.COMPAT_FORMAT}-[0-9a-f]{{8}}"
     assert re.fullmatch(pattern, dest_a.name) and re.fullmatch(pattern, dest_b.name)
     assert dest_a != dest_b  # two HF caches never share (and alternately rebuild) one view
     assert dest_a == PH._compat_dest(str(a), sha)  # stable for the same snapshot
@@ -1636,7 +1679,9 @@ def test_a_snapshot_that_keeps_changing_is_never_published(tmp_path, monkeypatch
 def test_every_view_in_a_cache_dir_shares_one_lock_file(tmp_path, monkeypatch):
     _stub_split(monkeypatch)
     snap = _real_9v_snapshot(tmp_path)
-    plain = _snapshot(tmp_path / "p", _small_cfg()) if (tmp_path / "p").mkdir() is None else None
+    other = tmp_path / "other"
+    other.mkdir()
+    plain = _snapshot(other, _small_cfg())
     cache = tmp_path / "cache"
     PC.build_compat_dir(str(snap), str(cache / "compat-a"))
     PC.build_compat_dir(str(snap), str(cache / "compat-b"))
@@ -1676,3 +1721,319 @@ def test_the_public_surface_is_what_phonon_py_uses():
     assert used <= set(PC.__all__)
     for internal in ("weights_name", "SOURCE_STAMP_FILE", "VOICE_VECTORS_FILE", "needs_compat"):
         assert internal not in PC.__all__
+
+
+# -- round 4: tensor sizes, content-addressed views, in-view voice ids, shadowing, globs, pids --
+
+
+def _st_file(tmp_path: Path, header: dict, data: bytes = b"") -> Path:
+    raw = json.dumps(header).encode()
+    f = tmp_path / "t.safetensors"
+    f.write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+    return f
+
+
+@pytest.mark.parametrize(
+    ("entry", "data"),
+    [
+        # shape claims 9 x 256 float32 values, offsets claim no data at all
+        ({"dtype": "F32", "shape": [9, 256], "data_offsets": [0, 0]}, b""),
+        # data present but not exactly shape x itemsize (short, and long)
+        ({"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 12]}, bytes(12)),
+        ({"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 20]}, bytes(20)),
+        ({"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}, bytes(4)),  # past the file
+        ({"dtype": "F33", "shape": [1], "data_offsets": [0, 4]}, bytes(4)),  # unknown dtype
+        ({"dtype": "F32", "shape": [-1], "data_offsets": [0, 4]}, bytes(4)),
+        ({"dtype": "F32", "shape": [1], "data_offsets": [4, 0]}, bytes(4)),  # end before start
+        ({"dtype": "F32", "shape": [1]}, b""),  # no offsets
+        ({"shape": [1], "data_offsets": [0, 4]}, bytes(4)),  # no dtype
+    ],
+)
+def test_a_tensor_whose_bytes_are_not_its_declared_shape_is_rejected(tmp_path, entry, data):
+    with pytest.raises(ValueError):
+        PC._safetensors_header(_st_file(tmp_path, {"voices": entry}, data))
+
+
+def test_well_formed_tensors_including_empty_and_metadata_are_accepted(tmp_path):
+    header = {
+        "__metadata__": {"format": "mlx"},
+        "a": {"dtype": "F32", "shape": [9, 2], "data_offsets": [0, 72]},
+        "b": {"dtype": "BF16", "shape": [1, 4, 0], "data_offsets": [72, 72]},  # empty latent
+        "c": {"dtype": "I64", "shape": [], "data_offsets": [72, 80]},  # scalar
+    }
+    assert set(PC._safetensors_header(_st_file(tmp_path, header, bytes(80)))) == {
+        "__metadata__",
+        "a",
+        "b",
+        "c",
+    }
+
+
+def test_a_hollow_or_misshapen_voice_vector_file_is_not_a_current_view(tmp_path, monkeypatch):
+    _stub_split(monkeypatch)
+    snap = _nine_snapshot_with(tmp_path)
+    dest = tmp_path / "cache" / "compat-9v"
+    PC.build_compat_dir(str(snap), str(dest))
+    vectors = dest / PC.VOICE_VECTORS_FILE
+    good = vectors.read_bytes()
+    assert PC._view_is_current(dest, str(snap))
+    cases = {
+        "hollow": _st_bytes({"voices": ([9, _D_MODEL], b"")}, dtype="F32"),
+        "wrong_dim": _st_bytes({"voices": ([9, 2], bytes(72))}, dtype="F32"),
+        "wrong_rows": _st_bytes({"voices": ([8, _D_MODEL], bytes(8 * _D_MODEL * 4))}, "F32"),
+        "wrong_dtype": _st_bytes({"voices": ([9, _D_MODEL], bytes(9 * _D_MODEL))}, "U8"),
+    }
+    for name, bad in cases.items():
+        vectors.write_bytes(bad)
+        assert not PC._view_is_current(dest, str(snap)), name
+    vectors.write_bytes(good)
+    assert PC._view_is_current(dest, str(snap))
+
+
+def test_the_name_of_a_view_follows_everything_it_is_built_from(tmp_path, monkeypatch):
+    """The identity digest is the last component of the view's directory name: it changes
+    with the config, an added entry, or (voice-table) the weights or the voice order, and
+    not otherwise."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    _stub_split(monkeypatch)
+    snap = _real_9v_snapshot(tmp_path)
+
+    def name() -> str:
+        return PH._compat_dest(str(snap), None).name
+
+    base = name()
+    assert name() == base  # stable
+    assert re.fullmatch(r"compat-local-[0-9a-f]{16}-mlxaudio.+-f\d+-[0-9a-f]{8}", base)
+    (snap / "extra.json").write_text("{}")
+    with_entry = name()
+    assert with_entry != base
+    (snap / "extra.json").unlink()
+    assert name() == base
+    _set_weights(snap / "model.safetensors", b"w2-new")
+    assert name() != base
+    cfg = json.loads((snap / "config.json").read_text())
+    swapped = json.loads(json.dumps(cfg))
+    ids = swapped["conditioners"][1]["lut"]["possible_values"]
+    ids[0], ids[1] = ids[1], ids[0]
+    before = name()
+    (snap / "config.json").write_text(json.dumps(swapped))
+    assert name() != before
+
+
+def test_a_changed_snapshot_publishes_a_new_view_and_leaves_the_old_one_alone(
+    tmp_path, monkeypatch
+):
+    """The root of 'a rebuild removed files a running server was using': the old view is a
+    different directory, untouched, and nothing is ever ``rmtree``d on the publish path."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    _stub_split(monkeypatch)
+    snap = _real_9v_snapshot(tmp_path)
+    old = Path(PH._compat_dir_for(str(snap), None))
+    old_files = {p.name: p.read_bytes() for p in old.iterdir() if p.is_file()}
+    removed: list[str] = []
+    real_rmtree = PC.shutil.rmtree
+
+    def spy(path, *a, **k):
+        removed.append(Path(path).name)
+        real_rmtree(path, *a, **k)
+
+    monkeypatch.setattr(PC.shutil, "rmtree", spy)
+    monkeypatch.setattr(PH.shutil, "rmtree", spy)
+    _set_weights(snap / "model.safetensors", b"w2-edited")
+    new = Path(PH._compat_dir_for(str(snap), None))
+    assert new != old and new.parent == old.parent
+    assert {p.name: p.read_bytes() for p in old.iterdir() if p.is_file()} == old_files
+    assert (old / PC.VOICE_VECTORS_FILE).is_file() and PC._view_is_current(new, str(snap))
+    assert old.name not in removed and new.name not in removed
+    assert all(PC.TMP_NAME_RE.fullmatch(n) for n in removed)  # only its own temp dirs
+
+
+def _age(path: Path, age_s: float) -> None:
+    t = time.time() - age_s
+    for p in [path, *path.iterdir()]:
+        os.utime(p, (t, t), follow_symlinks=False)
+
+
+def _view_dirs(parent: Path, key: str, digests: list[str]) -> list[Path]:
+    out = []
+    for d in digests:
+        v = parent / f"{key}-{d}"
+        v.mkdir(parents=True)
+        (v / "config.json").write_text("{}")
+        out.append(v)
+    return out
+
+
+def test_superseded_views_are_reclaimed_only_when_old_and_never_the_current_or_others(tmp_path):
+    parent = tmp_path / "phonon"
+    day = PH._SUPERSEDED_AGE_S
+    key = "compat-1234567890ab-deadbeef-mlxaudio0.6.11-f2"
+    cur, old, young = _view_dirs(parent, key, ["aaaaaaaa", "bbbbbbbb", "cccccccc"])
+    (other_key,) = _view_dirs(
+        parent, "compat-1234567890ab-cafebabe-mlxaudio0.6.11-f2", ["bbbbbbbb"]
+    )
+    (other_ver,) = _view_dirs(
+        parent, "compat-1234567890ab-deadbeef-mlxaudio0.6.10-f2", ["bbbbbbbb"]
+    )
+    aside = parent / f".{key}-bbbbbbbb.old-{os.getpid()}-123"
+    aside.mkdir()
+    (aside / "x").write_text("x")
+    odd = parent / "compat-keepme"  # not the strict name pattern
+    odd.mkdir()
+    (odd / "x").write_text("x")
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "payload").write_text("x")
+    link = parent / f"{key}-dddddddd"
+    link.symlink_to(target, target_is_directory=True)
+    for d in (cur, old, other_key, other_ver, aside, odd, target):
+        _age(d, 2 * day)
+
+    PH._sweep_superseded(parent, cur)  # current is old too: everything of its key goes
+    assert cur.exists() and young.exists()  # never the current; a young dir waits
+    assert not old.exists() and not aside.exists()
+    for kept in (other_key, other_ver, odd, target / "payload"):
+        assert kept.exists(), kept
+    assert link.is_symlink()  # never followed
+
+
+def test_nothing_is_reclaimed_while_the_current_view_is_young(tmp_path):
+    """A server started before the snapshot changed may still be reading the old view; a view
+    that was replaced a moment ago must outlive that."""
+    parent = tmp_path / "phonon"
+    key = "compat-1234567890ab-deadbeef-mlxaudio0.6.11-f2"
+    cur, old = _view_dirs(parent, key, ["aaaaaaaa", "bbbbbbbb"])
+    _age(old, 3 * PH._SUPERSEDED_AGE_S)
+    PH._sweep_superseded(parent, cur)
+    assert old.exists()
+
+
+def test_compat_dir_for_reclaims_superseded_views_after_a_day(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    snap = _prefetch_snapshot(tmp_path, monkeypatch)
+    sha = PH._REVISION_PINS[PH.PHONON_8M_MODEL]
+    first = Path(PH._compat_dir_for(str(snap), sha))
+    (snap / "config.json").write_text(json.dumps({**_small_cfg(), "temp": 0.5}))
+    second = Path(PH._compat_dir_for(str(snap), sha))
+    assert second != first and first.exists()  # a fresh generation is never swept in-call
+    _age(first, 3 * PH._SUPERSEDED_AGE_S)
+    _age(second, 3 * PH._SUPERSEDED_AGE_S)
+    assert Path(PH._compat_dir_for(str(snap), sha)) == second
+    assert second.exists() and not first.exists()
+
+
+@pytest.mark.asyncio
+async def test_the_served_voice_table_is_the_one_recorded_in_the_view(nine_backend, tmp_path):
+    """Editing the snapshot's voice order after the view was built must not remap names: the
+    vectors were split in the OLD order, so the OLD ids are what pairs with them."""
+    snap = tmp_path / "snapshot"
+    cfg = json.loads((snap / "config.json").read_text())
+    ids = cfg["conditioners"][1]["lut"]["possible_values"]
+    ids[0], ids[1] = ids[1], ids[0]
+    (snap / "config.json").write_text(json.dumps(cfg))
+    await nine_backend.start()
+    for slug, value in PH._NINE_VOICES:
+        assert nine_backend._voice_index[slug] == _TABLE_IDS.index(value)  # the build's order
+
+
+def test_the_view_records_the_voice_ids_it_was_split_for(tmp_path, monkeypatch):
+    _stub_split(monkeypatch)
+    snap = _real_9v_snapshot(tmp_path)
+    dest = tmp_path / "cache" / "compat-9v"
+    PC.build_compat_dir(str(snap), str(dest))
+    assert PC.view_voice_ids(str(dest)) == _TABLE_IDS
+    plain = _snapshot(tmp_path / "p", _small_cfg()) if (tmp_path / "p").mkdir() is None else None
+    PC.build_compat_dir(str(plain), str(tmp_path / "cache" / "compat-plain"))
+    assert PC.view_voice_ids(str(tmp_path / "cache" / "compat-plain")) is None
+    (dest / PC.SOURCE_STAMP_FILE).write_text(json.dumps({"voice_ids": []}))
+    with pytest.raises(ValueError):
+        PC.view_voice_ids(str(dest))
+
+
+@pytest.mark.parametrize("shadow", ["voices", "embeddings", "Voices", "EMBEDDINGS"])
+def test_a_voice_table_view_does_not_link_directories_that_shadow_the_default_voice(
+    tmp_path, monkeypatch, shadow
+):
+    """mlx-audio resolves ``default`` from ``voices/`` and ``embeddings/`` BEFORE
+    ``default-voice.safetensors`` (``setdefault``), so a snapshot's own ``default.safetensors``
+    there would replace the generated empty prompt for every voice."""
+    _stub_split(monkeypatch)
+    snap = _real_9v_snapshot(tmp_path)
+    (snap / shadow).mkdir()
+    (snap / shadow / "default.safetensors").write_bytes(b"hostile")
+    dest = tmp_path / "cache" / "compat-9v"
+    PC.build_compat_dir(str(snap), str(dest))
+    assert shadow not in os.listdir(dest) and not (dest / shadow).exists()
+    assert PC._view_is_current(dest, str(snap))
+    assert (dest / "tokenizer.json").is_symlink()  # everything else is still linked
+
+
+def test_a_plain_small_view_still_links_a_voices_directory(tmp_path):
+    snap = _snapshot(tmp_path, _small_cfg())
+    (snap / "voices").mkdir()
+    (snap / "voices" / "x.safetensors").write_bytes(b"x")
+    dest = tmp_path / "cache" / "compat-plain"
+    PC.build_compat_dir(str(snap), str(dest))
+    assert (dest / "voices").is_symlink() and PC._view_is_current(dest, str(snap))
+
+
+@pytest.mark.parametrize("char", ["@", "[", "]", "*", "?"])
+def test_a_cache_path_with_a_loader_breaking_character_is_refused(
+    seams, small_snapshot, monkeypatch, tmp_path, char
+):
+    cache = tmp_path / f"Models {char}SSD{char}" / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    assert PH._view_path_problem(str(cache)) is not None
+    with pytest.raises(RuntimeError, match="XDG_CACHE_HOME"):
+        PH._compat_dir_for(str(small_snapshot), None)
+    assert not cache.exists()  # nothing built
+
+
+@pytest.mark.parametrize("char", ["[", "*", "?"])
+def test_prefetch_with_a_glob_character_in_the_cache_path_warns(tmp_path, monkeypatch, char):
+    _prefetch_snapshot(tmp_path, monkeypatch)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / f"a{char}b"))
+    events: list[dict] = []
+    PH.prefetch_finalize("phonon-8m", events.append)
+    (event,) = events
+    assert event["event"] == "warning" and "XDG_CACHE_HOME" in event["message"]
+    assert "glob" in event["message"]
+
+
+def test_a_clean_path_has_no_view_path_problem():
+    assert PH._view_path_problem("/Users/me/.cache/pipecat-tts-server/phonon/compat-x-1") is None
+
+
+def test_the_glob_characters_are_the_ones_glob_expands():
+    """The upstream behaviour the guard stands in for: ``glob`` reads these as a pattern."""
+    import glob
+
+    assert {c for c in "[]*?" if glob.escape(c) != c} <= set(PH._GLOB_CHARS)
+
+
+def test_pid_alive_tells_a_live_pid_from_a_dead_one():
+    assert PH._pid_alive(os.getpid())
+    assert not PH._pid_alive(_dead_pid())
+    assert not PH._pid_alive(0) and not PH._pid_alive(-3) and not PH._pid_alive(10**30)
+
+
+def test_pid_alive_counts_a_process_we_may_not_signal_as_alive(monkeypatch):
+    def denied(pid, sig):
+        raise PermissionError
+
+    monkeypatch.setattr(PH.os, "kill", denied)
+    assert PH._pid_alive(4242)
+
+
+def test_the_sweep_keeps_an_old_temp_dir_of_a_live_build_and_removes_a_dead_ones(tmp_path):
+    """A Mac that slept >10 minutes in the middle of a split leaves a live build looking old."""
+    root = tmp_path / "phonon"
+    day = 24 * 3600.0
+    live = root / f".compat-k.tmp-{os.getpid()}-1"
+    dead = root / f".compat-k.tmp-{_dead_pid()}-1"
+    for d in (live, dead):
+        d.mkdir(parents=True)
+        (d / "x").write_text("x")
+        _age(d, day)
+    PH._sweep_stale_tmp(root)
+    assert live.exists() and not dead.exists()
