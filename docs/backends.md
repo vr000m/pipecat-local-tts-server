@@ -110,9 +110,10 @@ Operators are responsible for honouring each model's license.
 > `phonon-8m`, `phonon-15m` and `phonon-9v` (see Small models below).
 
 > Capability/latency figures in the per-backend sections below were measured on
-> mlx-audio 0.4.4; the pin is now 0.6.11. A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11) showed no
-> steady-state TTFB/RTF change except `dia`, ~1.4x slower RTF on 0.6.11 (see the
-> [profiling results](../scripts/profiling/README.md)).
+> mlx-audio 0.4.4; the pin is now 0.6.11. A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11) moved
+> steady-state TTFB/RTF by no more than ~15% (`qwen3_tts` 0.55 -> 0.47 RTF, 0.24 -> 0.21 s TTFB,
+> faster) except `dia`, ~1.4x slower RTF on 0.6.11. `voxtral_tts` and `fish_tts` were measured on
+> 0.6.11 only (see the [profiling results](../scripts/profiling/README.md)).
 
 ## Kokoro capabilities (as shipped)
 
@@ -240,25 +241,45 @@ pinned like the 31M and fp only. Things to know:
   `default-voice.safetensors` (`phonon-9v` ships none: the compat build writes an empty
   placeholder, and it advertises nine named voices instead, below); the 31M voice
   catalog was built for a different speaker space and is not verified against these models, so
-  `PIPECAT_TTS_PHONON_VOICES` is ignored for all three. The checkpoints have no speaker encoder, so
+  `PIPECAT_TTS_PHONON_VOICES` is ignored for all three. This is a deliberately conservative
+  rule, not a model limit: a catalog voice is a speaker latent projected by the model's own
+  speaker projection, so advertising one on a model it was not built for would promise audio
+  nobody has checked. Enabling them is a decision to take once a catalog voice has been
+  verified (intelligibility and speaker identity) against that model. The checkpoints have no speaker encoder, so
   they cannot clone from audio; a precomputed speaker latent in the same format
   (`speaker_wavs`, `[1, 512, 125]`) is the shape a future custom-voice hook would take.
-- **Compat shim.** Their config carries `mimi.decoder_dimension`, which mlx-audio 0.6.x cannot
-  load. `tts_server/backends/phonon_compat.py` rewrites the config into a cached view of the
-  snapshot (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha>-mlxaudio<ver>-f<format>`;
-  an unpinned local snapshot is keyed by a hash of its resolved path, and a cached view is
-  reused only while it still matches the snapshot: its links, its `config.json` (compared with
-  the rewrite of the current source config) and, for `phonon-9v`, every generated output; it is
-  rebuilt otherwise) and
-  patches two mlx-audio spots only while the model loads. The build writes all of its own files
-  into a fresh temp dir before linking any snapshot entry, then swaps the finished view in under
-  a lock (`<view>.lock`, kept), so it never writes through a snapshot symlink or into the Hugging
+- **Compat shim.** The 8m and 15m configs carry `mimi.decoder_dimension`, which mlx-audio 0.6.x
+  cannot load. The 9v config has no `mimi.decoder_dimension` (verified against the pinned
+  config, 2026-12): its `voice_name` conditioner, which mlx-audio does not implement, is what
+  triggers the shim, and the Mimi section is left flat. `tts_server/backends/phonon_compat.py`
+  rewrites the config into a cached view of the snapshot
+  (`$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha12>-<pathhash8>-mlxaudio<ver>-f<format>`,
+  where `<sha12>` is the first 12 characters of the pinned sha and `<pathhash8>` hashes the
+  resolved snapshot path, so two Hugging Face caches holding the same sha never share, and
+  rebuild, one view; an unpinned local snapshot is `compat-local-<pathhash16>-...`; a leading `~`
+  in `--model` is expanded first, as mlx-audio does). A cached view is reused only while it is
+  exactly the view of the snapshot as it is now: its directory listing equals the snapshot's
+  entries plus the files the build writes (no leftover link for an entry the snapshot dropped,
+  nothing missing), every link points at the snapshot's current file, its `config.json` is the
+  rewrite of the current source config, and, for `phonon-9v`, the generated safetensors are
+  complete (a cut-off or empty file, or a vector file with fewer rows than voices, is stale) and the
+  `.source-weights.json` stamp (size, mtime, ctime and inode of the source weights, plus a digest
+  of the voice table) matches; otherwise it is rebuilt. The build patches two mlx-audio spots
+  only while the model loads. It writes all of its own files
+  into a fresh temp dir before linking any snapshot entry, re-checks the finished temp view
+  against the snapshot right before publishing (a snapshot that changed mid-build is rebuilt
+  once, never published), then swaps it in under ONE lock file per cache dir (`.compat.lock`,
+  kept), so it never writes through a snapshot symlink or into the Hugging
   Face blobs. A hostile or ambiguous snapshot fails the build (`ValueError`, so `serve` fails
   loudly): a `weights_name` that is not a plain `*.safetensors` basename or collides with a
-  generated file, or a snapshot entry whose name equals a generated one ignoring case and
-  Unicode normalisation (`.source-weights.json`, `Default-Voice.safetensors`, `cond`, ...). A
-  `phonon-9v` view records a `.source-weights.json` stamp (size, mtime, ctime and inode of the
-  source weights) and is rebuilt when it changes. The same stale-temp sweep that covers
+  generated file, a snapshot entry whose name equals a generated one ignoring case and
+  Unicode normalisation (`.source-weights.json`, `Default-Voice.safetensors`, `cond`, ...), or,
+  for `phonon-9v`, any top-level `*.safetensors` besides the weights file (mlx-audio merges every
+  one in the dir, which would bring the `voice_name` tensors back). A cache root whose path
+  contains `@` (`XDG_CACHE_HOME=/Volumes/x@y/cache`) fails `serve` at start with a message naming
+  `XDG_CACHE_HOME`: mlx-audio 0.6.11 decides whether the view's `default-voice.safetensors` is a
+  `.safetensors` file by looking before the first `@`, so every utterance would otherwise fail
+  while warmup only logs. The same stale-temp sweep that covers
   quantize builds also removes abandoned `.compat-*.tmp-*` build dirs. The weight load stays strict, so a
   future mlx-audio change fails loudly instead of loading wrong. Remove the shim once mlx-audio
   supports the config.

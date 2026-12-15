@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension` config, which
   mlx-audio 0.6.11 cannot load; a gated-repo failure in `serve` now names the fix (`hf auth login`).
   `prefetch` prebuilds their compat view (emits no new event; a failure is a `warning`, and
-  `serve` builds it instead; this includes mlx-audio not being installed where `prefetch` runs), and stale `.compat-*.tmp-*` build dirs are swept. A cached compat view is rebuilt when its snapshot's `config.json` or weights change, and a snapshot whose entries collide with the view's generated files is refused.
+  `serve` builds it instead; this includes mlx-audio not being installed where `prefetch` runs), and stale `.compat-*.tmp-*` build dirs are swept. A cached compat view is reused only while it is exactly the view of its snapshot as it is now (entry set, links, rewritten config; for `phonon-9v` also complete generated safetensors and a stamp of the source weights plus voice table), and a snapshot whose entries collide with the view's generated files, or that keeps a second top-level `*.safetensors` next to the 9v weights, is refused.
+- Phonon compat views: the pinned view's cache key now includes a hash of the snapshot path (`compat-<sha12>-<pathhash8>-...`, so two Hugging Face caches no longer rebuild one shared view), all views in a cache dir share one `.compat.lock` file, a snapshot that changes while a view is built is rebuilt before it is published, a leading `~` in `--model` is expanded before the compat check, and an `@` in the cache path fails `serve` at start with a message naming `XDG_CACHE_HOME`.
 - `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
   and `phonon-9v` (fixed nine voices); it still applies to the 31M `phonon` backend only.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
@@ -34,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **mlx-audio 0.6.1 -> 0.6.11 for every backend extra.** Suite unchanged (807 passed for the bump alone, before the Phonon additions); live
-  RTF/TTFB A/B on the same machine is unchanged for kokoro, pocket_tts, phonon and qwen3_tts
-  (voxtral_tts and fish_tts re-measured against their documented baselines). `dia` is the one
+  RTF/TTFB A/B on the same machine is within ~15% for kokoro, pocket_tts, phonon and qwen3_tts
+  (qwen3_tts is faster: RTF 0.55 -> 0.47, TTFB 0.24 -> 0.21 s). voxtral_tts and fish_tts were
+  measured on 0.6.11 only, against their documented baselines. `dia` is the one
   regression: ~1.4x slower RTF (2.6-2.8 -> 3.3-4.8) and a slower cold start (13 s -> 37 s);
   cause not yet diagnosed. The Phonon revision pin is kept (0.6.11 also loads the 31M at HEAD,
   but the chunk-frame ceiling was measured on the pinned sha).

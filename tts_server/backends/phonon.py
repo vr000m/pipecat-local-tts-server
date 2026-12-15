@@ -48,7 +48,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import shutil
 import threading
 import time
@@ -71,11 +70,12 @@ logger = logging.getLogger("tts_server.backends.phonon")
 
 DEFAULT_PHONON_MODEL = "gradium/phonon-31m-en"
 
-# Per-repo revision pin table {repo_id: full 40-char sha} (Phase 0 Q1/Q2).
+# Repo ids of the small checkpoints (see "Small checkpoints" above).
 PHONON_8M_MODEL = "gradium/phonon-c39ba90f.50"
 PHONON_15M_MODEL = "gradium/phonon-e73abf82.50"
 PHONON_9V_MODEL = "gradium/phonon-hda192pw.15"
 
+# Per-repo revision pin table {repo_id: full 40-char sha} (Phase 0 Q1/Q2).
 _REVISION_PINS: dict[str, str] = {
     DEFAULT_PHONON_MODEL: "52433c46975bfa13144c56204c9f4ee1c5b148aa",
     PHONON_8M_MODEL: "eb5811895c01f5e0bbefe8ab8b01b8a890bda080",
@@ -86,7 +86,8 @@ _REVISION_PINS: dict[str, str] = {
 # Small checkpoints: gated on the Hub (accept the terms with the HF account whose token the
 # server uses), CC-BY-NC-4.0 (non-commercial), and only their shipped ``default`` voice is
 # advertised -- the 31M voice catalog was built for another speaker space and is not
-# verified against them. They load through ``phonon_compat`` (see that module).
+# verified against them (rationale: docs/backends.md, "Small models"). They load through
+# ``phonon_compat`` (see that module).
 _SMALL_REPOS = frozenset({PHONON_8M_MODEL, PHONON_15M_MODEL, PHONON_9V_MODEL})
 _NONCOMMERCIAL_REPOS = frozenset({PHONON_8M_MODEL, PHONON_15M_MODEL})
 # The 9-voice repo's card declares no license: warn to check before commercial use.
@@ -266,14 +267,15 @@ def _quantize(snapshot_path: str, dest: str, bits: int) -> None:
     convert(snapshot_path, dest, quantize=True, q_bits=bits, q_group_size=Q_GROUP_SIZE)
 
 
-# ``_ensure_quantized`` builds into ``.<final>.tmp-<pid>-<tid>`` and renames it into
-# place, so a crash (kill -9, power loss) mid-convert strands only that sibling dir.
+# ``_ensure_quantized`` and the compat view build into ``phonon_compat.tmp_sibling(final)``
+# (``.<final>.tmp-<pid>-<tid>``) and rename it into place, so a crash (kill -9, power loss)
+# mid-build strands only that sibling dir.
 # Age, not pid liveness, decides what is stale: a convert takes seconds (a few minutes
 # at worst), so a 10-minute-old dir cannot belong to a live one, and a pid check is
 # wrong across hosts sharing a home directory or after pid reuse. Kept short because a
 # convert that is killed on every start (launchd restarts it every 10 s) strands one
 # ~60 MB dir per start, and this age bounds how many pile up (~60 dirs, not ~360).
-_STALE_TMP_RE = re.compile(r"\..+\.tmp-\d+-\d+")
+_STALE_TMP_RE = phonon_compat.TMP_NAME_RE  # the pattern of ``phonon_compat.tmp_sibling``
 _STALE_TMP_AGE_S = 600.0
 
 
@@ -286,8 +288,8 @@ def _newest_mtime(path: str) -> float:
 
 
 def _sweep_stale_tmp(parent: Path, max_age_s: float = _STALE_TMP_AGE_S) -> None:
-    """Best-effort removal of orphaned quantize temp dirs under ``parent``. Only real
-    (non-symlink) directories named exactly ``.<name>.tmp-<int>-<int>`` whose newest
+    """Best-effort removal of orphaned quantize and compat-view temp dirs under ``parent``.
+    Only real (non-symlink) directories named exactly ``.<name>.tmp-<int>-<int>`` whose newest
     mtime is older than ``max_age_s`` go; any error leaves the entry in place."""
     try:
         entries = list(os.scandir(parent))
@@ -302,7 +304,7 @@ def _sweep_stale_tmp(parent: Path, max_age_s: float = _STALE_TMP_AGE_S) -> None:
                 continue
             if now - _newest_mtime(entry.path) <= max_age_s:
                 continue
-            logger.info("phonon: removing stale quantize temp dir %s", entry.path)
+            logger.info("phonon: removing stale quantize/compat temp dir %s", entry.path)
             shutil.rmtree(entry.path, ignore_errors=True)
         except OSError:
             continue
@@ -318,7 +320,7 @@ def _ensure_quantized(snapshot_path: str, sha: str, bits: int) -> str:
     if final.is_dir():
         return str(final)
     final.parent.mkdir(parents=True, exist_ok=True)
-    tmp = final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+    tmp = phonon_compat.tmp_sibling(final)
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         _quantize(snapshot_path, str(tmp), bits)
@@ -344,16 +346,25 @@ def _load_model_compat(path: str) -> Any:
         return _load_model(path)
 
 
+def _local_model_path(model_id: str) -> str:
+    """``model_id`` with a leading ``~`` expanded, as mlx-audio's ``get_model_path`` does
+    before it looks for a local snapshot. The ONE place a model id becomes a local snapshot
+    path here: ``start()`` and ``prefetch_specs`` both go through it, so the compat-shim
+    detection, the cache key and the view all see the path mlx-audio would load. An HF repo id
+    is returned unchanged."""
+    return os.path.expanduser(model_id)
+
+
 def _compat_dest(snapshot: str, sha: str | None) -> Path:
-    """Where the compat view of ``snapshot`` lives, keyed by pin sha + mlx-audio version +
-    compat format so a pin bump, an mlx-audio upgrade or a change to the rewrite builds a
-    fresh one. An unpinned snapshot (``sha`` None) is keyed by its resolved path instead,
-    so two local snapshots never share a view (and so never each other's weights)."""
-    ident = (
-        sha[:12]
-        if sha
-        else "local-" + hashlib.sha256(os.path.realpath(snapshot).encode("utf-8")).hexdigest()[:16]
-    )
+    """Where the compat view of ``snapshot`` lives, keyed by the resolved snapshot path +
+    mlx-audio version + compat format, so a pin bump, an mlx-audio upgrade or a change to the
+    rewrite builds a fresh one. The path hash is part of EVERY key: a view's currency requires
+    links into that exact snapshot, so two HF caches (different ``HF_HUB_CACHE``) holding the
+    same pinned sha must not share, and alternately rebuild, one view. A pinned key reads
+    ``compat-<sha12>-<pathhash8>-...``; an unpinned snapshot (``sha`` None) is
+    ``compat-local-<pathhash16>-...``."""
+    path_hash = hashlib.sha256(os.path.realpath(snapshot).encode("utf-8")).hexdigest()
+    ident = f"{sha[:12]}-{path_hash[:8]}" if sha else f"local-{path_hash[:16]}"
     key = f"compat-{ident}-mlxaudio{_mlx_audio_version()}-f{phonon_compat.COMPAT_FORMAT}"
     return _cache_root() / "pipecat-tts-server" / "phonon" / key
 
@@ -361,6 +372,17 @@ def _compat_dest(snapshot: str, sha: str | None) -> Path:
 def _compat_dir_for(snapshot: str, sha: str | None) -> str:
     """Build (or reuse) the compat view of ``snapshot`` at ``_compat_dest``."""
     dest = _compat_dest(snapshot, sha)
+    if "@" in str(dest):
+        # mlx-audio 0.6.11's pocket_tts decides whether a voice path is a ``.safetensors``
+        # file with ``str(path).split("@")[0].endswith(".safetensors")`` (get_state_for_audio_
+        # prompt), and it reads the view's ``default-voice.safetensors`` that way: with '@'
+        # anywhere in the view's path it decodes the file as audio and EVERY utterance fails
+        # (warmup only logs). Refuse at start instead.
+        raise RuntimeError(
+            f"phonon: the compat view path {str(dest)!r} contains '@', which mlx-audio's "
+            "default-voice loader cannot handle; point XDG_CACHE_HOME (or HOME) at a path "
+            "without '@'"
+        )
     # A build killed mid-way (kill -9, launchd restarting a slow first start) strands
     # ``.<key>.tmp-<pid>-<tid>``; age out those siblings as ``_ensure_quantized`` does.
     _sweep_stale_tmp(dest.parent)
@@ -588,7 +610,7 @@ class PhononBackend:
                 local_path,
             )
         else:
-            local_path = self._model_id
+            local_path = _local_model_path(self._model_id)
             logger.warning(
                 "phonon: model %r has no revision pin; loading as given (the pinned "
                 "default is %s@%s)",
@@ -874,7 +896,7 @@ def prefetch_specs(model: str | None) -> list:
         specs = model_specs(model_id, DEFAULT_PHONON_MODEL)
     resolved, _unknown = phonon_voices.resolve_enabled(_enabled_from_env())
     if (pin is not None and pin[0] in _SMALL_REPOS) or (
-        pin is None and phonon_compat.snapshot_needs_compat(model_id)
+        pin is None and phonon_compat.snapshot_needs_compat(_local_model_path(model_id))
     ):
         # Default voice only (shipped in the model repo); the same decision ``start()``
         # makes for a snapshot it loads through the compat shim (``_compat_loaded``).

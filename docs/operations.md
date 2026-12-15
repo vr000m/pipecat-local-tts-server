@@ -186,7 +186,7 @@ and phonon's pinned revision and `PIPECAT_TTS_PHONON_VOICES` files. For the
 `phonon-q8`/`phonon-q4` aliases it also runs the one-time quantization; for `phonon-8m`,
 `phonon-15m` and `phonon-9v` it prebuilds the compat view `serve` loads (silent; `phonon-9v`
 imports mlx to split its weights; a failure is a `warning` event, and `serve` builds it
-instead). Those three are gated Hugging Face repos: run `hf auth login` (or set
+instead; a cache path containing `@` is such a failure, and `serve` refuses to start there). Those three are gated Hugging Face repos: run `hf auth login` (or set
 `HF_TOKEN`) for an account that accepted their terms first, or prefetch fails with Hugging
 Face's gated-repo error. Weights go
 to the standard Hugging Face cache (`HF_HOME` / `HF_HUB_CACHE`), shared with

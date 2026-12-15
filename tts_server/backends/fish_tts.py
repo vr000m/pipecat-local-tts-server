@@ -542,8 +542,7 @@ class FishBackend:
         mx.disable_compile()
 
         # Re-verify the live ``generate()`` signature. Phase 0 pinned
-        # ``mlx-audio==0.4.4``; the pin is now 0.6.11 and this signature is re-verified on
-        # each bump. A future bump that drops one of the advertised extras would silently
+        # ``mlx-audio==0.4.4``; this signature is re-verified on each mlx-audio bump. A future bump that drops one of the advertised extras would silently
         # break the contract. Warn (do not hard-fail) so
         # an upstream signature reshape is actionable rather than fatal at
         # serve time. Shared helper (dia.py uses the same one).

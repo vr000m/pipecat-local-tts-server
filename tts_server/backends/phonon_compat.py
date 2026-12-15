@@ -32,19 +32,29 @@ Lean: stdlib only at module load; mlx / mlx_audio are imported inside the patch 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shutil
+import struct
 import threading
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-try:  # POSIX only; the build lock degrades to a no-op where it is missing
-    import fcntl
-except ImportError:  # pragma: no cover - not reachable on macOS / Linux
-    fcntl = None  # type: ignore[assignment]
+# The names ``phonon.py`` uses; everything else is internal (tests reach in by attribute).
+__all__ = [
+    "COMPAT_FORMAT",
+    "TMP_NAME_RE",
+    "build_compat_dir",
+    "load_voice_vectors",
+    "loader_patches",
+    "snapshot_needs_compat",
+    "tmp_sibling",
+    "voice_ids",
+]
 
 # Serialises the process-wide monkeypatching (one model load at a time).
 _PATCH_LOCK = threading.Lock()
@@ -53,13 +63,15 @@ _MIMI_PASSTHROUGH = ("sample_rate", "channels", "frame_rate", "gelu")
 
 # Bump when ``rewrite_config`` / ``_split_voice_weights`` change what they write, so a cached
 # compat dir built by older code is not reused (it is part of the cache key, see phonon.py).
-COMPAT_FORMAT = 1
+COMPAT_FORMAT = 2
 
 VOICE_CONDITIONER = "voice_name"
 VOICE_VECTORS_FILE = os.path.join("cond", "voice_conditioning.safetensors")
-# Identity (size, mtime, ctime, inode) of the source weights a voice-table view was split from
-# (see ``_view_is_current``).
+# Identity (size, mtime, ctime, inode) of the source weights, plus a digest of the voice table,
+# a voice-table view was split from (see ``_view_is_current``).
 SOURCE_STAMP_FILE = ".source-weights.json"
+# ONE advisory lock file per cache dir (never removed), shared by every view built in it.
+_LOCK_FILE = ".compat.lock"
 _DEFAULT_WEIGHTS_NAME = "model.safetensors"
 CONFIG_FILE = "config.json"
 DEFAULT_VOICE_FILE = "default-voice.safetensors"
@@ -148,13 +160,14 @@ def _norm(name: str) -> str:
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
 
 
-def weights_name(cfg: dict[str, Any], snapshot: str) -> str:
+def weights_name(cfg: dict[str, Any]) -> str:
     """The ``weights_name`` a voice-table config names, validated. It is used as a read
-    path under ``snapshot`` and a write path under the compat dir, and the config comes from
+    path under the snapshot and a write path under the compat dir, and the config comes from
     a downloaded repo, so only a plain ``*.safetensors`` basename is accepted. It must not
     collide (case / Unicode-normalisation-insensitively) with a file the build writes itself
-    (``default-voice.safetensors``, the stamp, ``config.json``), nor differ only that way
-    from a snapshot entry: on a case-insensitive volume the two would be one file."""
+    (``default-voice.safetensors``, the stamp, ``config.json``). A SNAPSHOT entry that differs
+    from it only by case / normalisation is refused by ``_expected_view`` (it checks every
+    entry against the written names, this one included)."""
     name = cfg.get("weights_name")
     if name is None:
         return _DEFAULT_WEIGHTS_NAME
@@ -170,32 +183,36 @@ def weights_name(cfg: dict[str, Any], snapshot: str) -> str:
     key = _norm(name)
     if key in {_norm(n) for n in (CONFIG_FILE, DEFAULT_VOICE_FILE, SOURCE_STAMP_FILE, _COND_DIR)}:
         raise ValueError(f"weights_name {name!r} collides with a file the compat build writes")
-    for entry in os.listdir(snapshot):
-        if entry != name and _norm(entry) == key:
-            raise ValueError(f"weights_name {name!r} is ambiguous with snapshot entry {entry!r}")
     return name
 
 
-def _generated_names(cfg: dict[str, Any], snapshot: str) -> tuple[frozenset[str], frozenset[str]]:
+def _generated_names(cfg: dict[str, Any]) -> tuple[frozenset[str], frozenset[str]]:
     """``(written, sources)``: every name the build writes into the view itself, and the
     subset whose same-named snapshot entry is its legitimate input (so it is read, not
-    linked). The single list the build, the entry skip-set and ``_view_is_current`` share."""
+    linked). The single list the build and ``_expected_view`` share."""
     if voice_ids(cfg) is None:
         return frozenset({CONFIG_FILE}), frozenset({CONFIG_FILE})
-    weights = weights_name(cfg, snapshot)
+    weights = weights_name(cfg)
     written = frozenset({CONFIG_FILE, weights, DEFAULT_VOICE_FILE, SOURCE_STAMP_FILE, _COND_DIR})
     return written, frozenset({CONFIG_FILE, weights, DEFAULT_VOICE_FILE})
 
 
-def _view_entries(cfg: dict[str, Any], snapshot: str) -> list[str]:
-    """The snapshot entries the view symlinks. ``ValueError`` if an entry could shadow a
-    file the build writes: it is neither byte-identical to a name it legitimately supplies
-    nor distinct from every written name once case / NFC are ignored (a hostile local
-    snapshot, e.g. a clone with ``.source-weights.json`` or ``Default-Voice.safetensors``
-    symlinks, must not steer a write)."""
-    written, sources = _generated_names(cfg, snapshot)
+def _expected_view(cfg: dict[str, Any], snapshot: str) -> tuple[list[str], frozenset[str]]:
+    """``(links, written)``: THE description of a view of ``snapshot`` -- the snapshot
+    entries it symlinks and the names the build writes into it. Its directory listing is
+    exactly ``links`` plus ``written`` (``_view_is_current`` requires equality).
+
+    ``ValueError`` if an entry could shadow a file the build writes (neither byte-identical to
+    a name it legitimately supplies nor distinct from every written name once case / NFC are
+    ignored: a hostile local snapshot, e.g. a clone with ``.source-weights.json`` or
+    ``Default-Voice.safetensors`` symlinks, must not steer a write), or, for a voice-table
+    model, if the snapshot has any top-level ``*.safetensors`` besides the weights file and the
+    placeholder voice: mlx-audio merges EVERY top-level safetensors file in the dir, so a
+    linked unsplit one would bring the ``voice_name`` tensors back next to the split weights."""
+    written, sources = _generated_names(cfg)
+    voice_table = voice_ids(cfg) is not None
     keys = {_norm(n) for n in written}
-    names: list[str] = []
+    links: list[str] = []
     for entry in os.listdir(snapshot):
         if entry in sources:
             continue
@@ -203,34 +220,97 @@ def _view_entries(cfg: dict[str, Any], snapshot: str) -> list[str]:
             raise ValueError(
                 f"snapshot entry {entry!r} collides with a file the compat build writes"
             )
-        names.append(entry)
-    return names
+        if voice_table and entry.casefold().endswith(".safetensors"):
+            raise ValueError(
+                f"snapshot entry {entry!r} is a second top-level safetensors file next to the "
+                f"weights {weights_name(cfg)!r}; mlx-audio would merge it back into the split "
+                "weights, so this voice-table snapshot is not supported"
+            )
+        links.append(entry)
+    return links, written
 
 
-def _source_stamp(weights_path: str) -> dict[str, int]:
-    """Identity of the source weights. ``ctime`` cannot be restored from user space (unlike
-    ``mtime``) and ``ino`` changes when a file is replaced, so a same-size replacement with
-    a restored mtime is still seen."""
+def _voices_digest(voices: list[str]) -> str:
+    return hashlib.sha256(json.dumps(voices).encode("utf-8")).hexdigest()[:16]
+
+
+def _source_stamp(weights_path: str, voices: list[str]) -> dict[str, Any]:
+    """Identity of the source weights and of the voice table they were split for. ``ctime``
+    cannot be restored from user space (unlike ``mtime``) and ``ino`` changes when a file is
+    replaced, so a same-size replacement with a restored mtime is still seen. The rewritten
+    config drops the voice table, so the digest is what notices a voice removed and restored."""
     st = os.stat(weights_path)  # follows the HF snapshot symlink to the blob
     return {
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
         "ctime_ns": st.st_ctime_ns,
         "ino": st.st_ino,
+        "voices": _voices_digest(voices),
     }
 
 
+_MAX_SAFETENSORS_HEADER = 64 * 1024 * 1024
+
+
+def _safetensors_header(path: Path) -> dict[str, Any]:
+    """The JSON header of a structurally complete safetensors file (stdlib only: an 8-byte
+    little-endian length, the JSON, then the data it addresses). ``ValueError`` if the file is
+    empty, truncated or malformed, so a cut-short generated output is not taken for a view."""
+    size = os.stat(path).st_size
+    with open(path, "rb") as fh:
+        raw = fh.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"{path}: too short for a safetensors header")
+        (hlen,) = struct.unpack("<Q", raw)
+        if not 0 < hlen <= _MAX_SAFETENSORS_HEADER or 8 + hlen > size:
+            raise ValueError(f"{path}: bad safetensors header length {hlen}")
+        header = json.loads(fh.read(hlen))
+    if not isinstance(header, dict):
+        raise ValueError(f"{path}: safetensors header is not an object")
+    data_end = 0
+    for key, meta in header.items():
+        if key != "__metadata__":
+            data_end = max(data_end, int(meta["data_offsets"][1]))
+    if size < 8 + hlen + data_end:
+        raise ValueError(f"{path}: truncated (data ends past the end of the file)")
+    return header
+
+
+def _check_generated_outputs(final: Path, n_voices: int) -> None:
+    """Raise unless the voice-table build's outputs in ``final`` are loadable-shaped: the
+    split weights carry no ``voice_name`` tensor, the placeholder voice has its latent, and
+    the vectors file has one row per configured voice (a short or cut-off file would fail
+    the load, or index past the end, on every start)."""
+    for rel in (DEFAULT_VOICE_FILE, VOICE_VECTORS_FILE):
+        if (final / rel).is_symlink():
+            raise ValueError(f"{rel} is a symlink")
+    if "speaker_wavs" not in _safetensors_header(final / DEFAULT_VOICE_FILE):
+        raise ValueError("placeholder voice has no speaker_wavs tensor")
+    vectors = _safetensors_header(final / VOICE_VECTORS_FILE).get("voices")
+    shape = vectors.get("shape") if isinstance(vectors, dict) else None
+    if not isinstance(shape, list) or len(shape) != 2 or shape[0] != n_voices:
+        raise ValueError(f"voice vectors shape {shape!r} does not hold {n_voices} voices")
+
+
 def _view_is_current(final: Path, snapshot: str) -> bool:
-    """Whether the cached ``final`` is still a valid view of THIS ``snapshot``: every symlinked
-    entry points at the snapshot's current file, its ``config.json`` is the rewrite of the
-    CURRENT source config, and (voice-table models) the generated outputs exist and the
-    weights they were split from are unchanged. A dir built for another snapshot (an unpinned
-    local path), left dangling by a moved/cleared Hugging Face cache, split from since-replaced
-    weights, or missing an output is stale."""
+    """Whether the cached ``final`` is exactly the view of THIS ``snapshot`` as it is NOW.
+
+    * its directory listing equals ``_expected_view`` (no entry for a file the snapshot no
+      longer has, none missing), and every link points at the snapshot's current file;
+    * its ``config.json`` is the rewrite of the CURRENT source config;
+    * (voice-table models) the generated outputs are loadable-shaped (``_check_generated_outputs``)
+      and the stamp -- source weights identity + voice-table digest -- matches.
+
+    A dir built for another snapshot (an unpinned local path), left dangling by a moved or
+    cleared Hugging Face cache, split from since-replaced weights or a different voice table,
+    cut short, or holding extra entries is stale."""
     try:
         with open(os.path.join(snapshot, CONFIG_FILE), encoding="utf-8") as fh:
             cfg = json.load(fh)
-        for name in _view_entries(cfg, snapshot):
+        links, written = _expected_view(cfg, snapshot)
+        if set(os.listdir(final)) != set(links) | written:
+            return False
+        for name in links:
             link = final / name
             if not link.is_symlink() or os.path.realpath(link) != os.path.realpath(
                 os.path.join(snapshot, name)
@@ -242,36 +322,41 @@ def _view_is_current(final: Path, snapshot: str) -> bool:
         with open(view_config, encoding="utf-8") as fh:
             if json.load(fh) != rewrite_config(cfg):
                 return False
-        if voice_ids(cfg) is not None:
-            weights = weights_name(cfg, snapshot)
+        voices = voice_ids(cfg)
+        if voices is not None:
+            weights = weights_name(cfg)
             # The split weights are copies, so a symlink check cannot see them go stale, and
             # every generated output must be there or the load fails on every start.
-            if (final / _COND_DIR).is_symlink():
+            if (final / _COND_DIR).is_symlink() or os.listdir(final / _COND_DIR) != [
+                os.path.basename(VOICE_VECTORS_FILE)
+            ]:
                 return False
-            for rel in (weights, DEFAULT_VOICE_FILE, VOICE_VECTORS_FILE):
-                out = final / rel
-                if out.is_symlink() or not out.is_file():
-                    return False
+            if (final / weights).is_symlink() or any(
+                k.startswith(_VOICE_KEY_PREFIX) for k in _safetensors_header(final / weights)
+            ):
+                return False
+            _check_generated_outputs(final, len(voices))
             with open(final / SOURCE_STAMP_FILE, encoding="utf-8") as fh:
                 built_from = json.load(fh)
-            if built_from != _source_stamp(os.path.join(snapshot, weights)):
+            if built_from != _source_stamp(os.path.join(snapshot, weights), voices):
                 return False
         return True
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, struct.error):
         return False
 
 
 @contextlib.contextmanager
 def _dest_lock(final: Path) -> Iterator[None]:
-    """Exclusive advisory lock on a sibling ``<dest>.lock`` file, so that checking a view,
+    """Exclusive advisory lock on ONE fixed ``.compat.lock`` file in ``final``'s parent (the
+    cache dir; shared by every view in it, builds are rare), so that checking a view,
     clearing it and renaming a fresh one in are one step across processes and threads (a
     second builder must not delete the view a first one just installed while a server is
     loading from it). The lock file is never removed (removing it would let two builders
-    hold different inodes)."""
-    if fcntl is None:  # pragma: no cover - not reachable on macOS / Linux
-        yield
-        return
-    path = final.parent / f"{final.name}.lock"
+    hold different inodes). ``fcntl`` is imported here, unguarded: a platform without it
+    fails loudly instead of running the build unlocked."""
+    import fcntl
+
+    path = final.parent / _LOCK_FILE
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -280,18 +365,29 @@ def _dest_lock(final: Path) -> Iterator[None]:
         os.close(fd)  # drops the flock
 
 
+# Temp sibling of a view / quantized dir while it is built: ``.<name>.tmp-<pid>-<tid>``. The
+# name and the pattern the stale-dir sweep (``phonon._sweep_stale_tmp``) matches live here so
+# they cannot drift apart.
+TMP_NAME_RE = re.compile(r"\..+\.tmp-\d+-\d+")
+
+
+def tmp_sibling(final: Path) -> Path:
+    """The temp dir ``final`` is built in before it is renamed into place."""
+    return final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+
+
 def _build_into(tmp: Path, snapshot: str) -> None:
     """Fill the empty dir ``tmp`` with the view. Every file the build writes goes in FIRST,
     with nothing from the snapshot present yet, so a write can never follow a snapshot
     symlink; only then are the snapshot entries linked (never overwriting)."""
     with open(os.path.join(snapshot, CONFIG_FILE), encoding="utf-8") as fh:
         cfg = json.load(fh)
-    names = _view_entries(cfg, snapshot)  # refuses a colliding entry before anything is written
+    names, _written = _expected_view(cfg, snapshot)  # refuses a colliding entry before any write
     voices = voice_ids(cfg)
     if voices:
-        weights = weights_name(cfg, snapshot)
+        weights = weights_name(cfg)
         src = os.path.join(snapshot, weights)
-        stamp = _source_stamp(src)  # taken before the read, so a later change is seen
+        stamp = _source_stamp(src, voices)  # taken before the read, so a later change is seen
         _split_voice_weights(src, tmp, weights, len(voices), int(cfg["mimi"]["dimension"]))
         with open(tmp / SOURCE_STAMP_FILE, "x", encoding="utf-8") as fh:
             json.dump(stamp, fh)
@@ -306,26 +402,46 @@ def _build_into(tmp: Path, snapshot: str) -> None:
             ) from exc
 
 
+def _fresh_tmp(final: Path) -> Path:
+    tmp = tmp_sibling(final)
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    return tmp
+
+
 def build_compat_dir(snapshot: str, dest: str) -> str:
     """Materialise ``dest``: every snapshot file symlinked except ``config.json`` (the
     rewritten one) and, for a voice-table model, the files the build generates. An existing
-    ``dest`` is reused only while it is still a valid view of ``snapshot``
+    ``dest`` is reused only while it is still exactly the view of ``snapshot``
     (``_view_is_current``); otherwise it is rebuilt in a temp sibling OUTSIDE the lock, then
     swapped in under ``_dest_lock`` after re-checking, so a concurrent builder's finished view
-    is kept rather than deleted. ``ValueError`` for a snapshot whose entries or
-    ``weights_name`` collide with the files the build writes. Returns ``dest``."""
+    is kept rather than deleted. The temp view is itself re-validated against the snapshot
+    under the lock, right before it is published: one that went stale while it was being built
+    (the snapshot changed in between) is rebuilt there once, never published. ``ValueError``
+    for a snapshot whose entries or ``weights_name`` collide with the files the build writes.
+    Returns ``dest``."""
     final = Path(dest)
     if final.is_dir() and _view_is_current(final, snapshot):
         return str(final)
     final.parent.mkdir(parents=True, exist_ok=True)
-    tmp = final.parent / f".{final.name}.tmp-{os.getpid()}-{threading.get_ident()}"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir()
+    tmp = _fresh_tmp(final)
     try:
         _build_into(tmp, snapshot)
         with _dest_lock(final):
             if final.is_dir() and _view_is_current(final, snapshot):
                 return str(final)  # a concurrent builder finished first: keep its view
+            if not _view_is_current(tmp, snapshot):
+                # The snapshot changed after the build read it: rebuild once, under the lock
+                # (nobody else can publish meanwhile), and refuse to publish anything that is
+                # still not current.
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp = _fresh_tmp(final)
+                _build_into(tmp, snapshot)
+                if not _view_is_current(tmp, snapshot):
+                    raise RuntimeError(
+                        f"compat view of {snapshot} was not current when it was built; the "
+                        "snapshot is changing under the build"
+                    )
             if final.is_dir():
                 shutil.rmtree(final, ignore_errors=True)
             try:

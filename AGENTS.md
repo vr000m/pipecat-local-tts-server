@@ -167,7 +167,7 @@ are validated against the advertised lists (fail-closed); `speed` is clamped to
 ## Layout
 
 - `tts_server/` — protocol, backend abstraction, server, async client, CLI.
-- `tts_server/backends/` — lazy-imported per-model backends (Kokoro first); `phonon_compat.py` is the loader shim for the small Phonon checkpoints (`phonon-8m`/`15m`/`9v`).
+- `tts_server/backends/` — lazy-imported per-model backends (Kokoro first); `phonon_compat.py` is the loader shim for the small Phonon checkpoints (`phonon-8m`/`15m`/`9v`). Its views live under `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` (keyed by pin sha + snapshot-path hash, one shared `.compat.lock`; a cache path containing `@` is refused at start); `phonon.py` uses only the names in its `__all__`.
 - `examples/` — stdlib oracle (`reference_client.py`) + Pipecat adapter (`pipecat_tts_service.py`).
 - `tests/`, `tests/smoke/` — unit + live smoke tests.
 - `scripts/render_tts_plist.py` — plist renderer for launchd agents (pure `plistlib`, injection-safe, fail-closed auth).

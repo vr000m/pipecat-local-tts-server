@@ -10,7 +10,7 @@ Each backend module declares what it needs through a module-level
 ``prefetch_specs(model) -> list[SnapshotSpec]`` placed next to its default model
 constant, so a pin bump stays a one-file change. Two optional hooks:
 ``prefetch_finalize(model, emit)`` runs after the downloads (phonon converts its
-quantized aliases there) and ``prefetch_check_extra(model) -> dict`` adds fields
+quantized aliases there and prebuilds the compat view of its small checkpoints) and ``prefetch_check_extra(model) -> dict`` adds fields
 to the ``--check`` summary. The hook protocols live in ``tts_server.backend``
 (``BackendPrefetch`` / ``SupportsPrefetch*``); the module is found through the
 backend registry (``tts_server.backends.BACKENDS``), so there is no separate
