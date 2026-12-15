@@ -263,15 +263,20 @@ pinned like the 31M and fp only. Things to know:
     (`<sha12>` is the first 12 characters of the pinned sha). A Hugging Face snapshot at a
     revision never changes, so the view depends only on the pin, the mlx-audio version and
     the compat format: it is built once, into an empty temp dir, and renamed into place under
-    one lock file per cache dir (`.compat.lock`, kept). A directory at that name is therefore
-    complete and is reused as is; a failed or interrupted build publishes nothing. Nothing ever
+    one lock file per cache dir (`.compat.lock`, kept). The build refuses a partial snapshot
+    (no weights, no tokenizer, or for 8m / 15m no `default-voice.safetensors`), as Hugging Face
+    can return one offline. It flushes the view to disk before the rename. A directory at that
+    name is therefore complete and is reused as is; a failed or interrupted build publishes
+    nothing. Nothing ever
     deletes, moves or rebuilds a published view (a running server re-reads
     `default-voice.safetensors` through it on every utterance). A superseded view can only come
     from a pin bump, an mlx-audio upgrade or a compat-format bump; it is never deleted
     automatically and is safe to remove by hand (`rm -rf` the old `compat-*` dir under the
     phonon cache dir) while no `phonon-8m` / `phonon-15m` / `phonon-9v` server is running (a
     `phonon-9v` view is about 25 MB). Two Hugging Face caches holding the same pin share the
-    one view, which links into the cache that built it.
+    one view, which links into the cache that built it by absolute path. If that cache is
+    moved or deleted, every later start of that alias fails to load, and nothing rebuilds the
+    view. To fix it, delete that one `compat-*` dir; the next start rebuilds it.
   - **An unpinned local `--model <dir>`** holding one of these checkpoints (a leading `~` is
     expanded first, as mlx-audio does) may be edited at any time, so its view is never cached:
     each `serve` process builds a private view in a hidden `.compat-local.tmp-<pid>-<ns>` dir,
@@ -304,7 +309,9 @@ pinned like the 31M and fp only. Things to know:
   - **Temp dirs.** The stale-temp sweep that covers quantize builds also removes abandoned
     compat build dirs (`.compat-*.tmp-*`) and a crashed server's private view, but skips a dir
     whose process (the pid in its name) is still alive and a dir whose newest entry changed
-    within the last 10 minutes (600 s, a chosen value).
+    within the last 10 minutes (600 s, a chosen value). It checks that pid on its own host
+    only, so keep the phonon cache dir host-local. On a cache shared between hosts (e.g.
+    NFS), one host can remove a private view that a server on another host still uses.
 - **`phonon-9v` has 9 built-in voices instead.** Its voice is a lookup table (not a speaker
   latent), advertised as `reuben`, `sterling`, `russell`, `toby` (male) and `harper`, `tilly`,
   `marlowe`, `brooklyn`, `freya` (female), with no `default`; a client that names no voice gets

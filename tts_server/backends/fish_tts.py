@@ -1,4 +1,4 @@
-"""fish_tts — Fish Audio S2 Pro backend (mlx-audio 0.4.4, ``fish_qwen3_omni``).
+"""fish_tts — Fish Audio S2 Pro backend (mlx-audio 0.6.11, ``fish_qwen3_omni``).
 
 ``fish_tts`` is a **segment-level** backend, like ``dia`` — Fish's ``generate()``
 explicitly raises ``NotImplementedError`` on ``stream=True`` (Phase 0 Q3
@@ -541,8 +541,9 @@ class FishBackend:
         # Called immediately after ``load()``, before warmup.
         mx.disable_compile()
 
-        # Re-verify the live ``generate()`` signature. Phase 0 pinned
-        # ``mlx-audio==0.4.4``; this signature is re-verified on each mlx-audio bump. A future bump that drops one of the advertised extras would silently
+        # Re-verify the live ``generate()`` signature. Written against
+        # ``mlx-audio==0.4.4`` (Phase 0) and re-verified on each mlx-audio bump (now
+        # 0.6.11). A future bump that drops one of the advertised extras would silently
         # break the contract. Warn (do not hard-fail) so
         # an upstream signature reshape is actionable rather than fatal at
         # serve time. Shared helper (dia.py uses the same one).

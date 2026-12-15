@@ -10,6 +10,7 @@ rewrite reads).
 # ruff: noqa: F811  (the imported ``seams`` fixture is re-requested by name in test args)
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -114,6 +115,7 @@ def _snapshot(tmp_path: Path, cfg: dict) -> Path:
     (snap / "config.json").write_text(json.dumps(cfg))
     (snap / "model.safetensors").write_bytes(b"w")
     (snap / "default-voice.safetensors").write_bytes(b"v")
+    (snap / "tokenizer.model").write_bytes(b"tok")
     return snap
 
 
@@ -233,6 +235,8 @@ def small_snapshot(seams, tmp_path, monkeypatch):  # noqa: F811
     snap.mkdir()
     (snap / "config.json").write_text(json.dumps(_small_cfg()))
     (snap / "model.safetensors").write_bytes(b"w")
+    (snap / "default-voice.safetensors").write_bytes(b"v")
+    (snap / "tokenizer.model").write_bytes(b"tok")
     compat_loads: list[str] = []
 
     def load_compat(path):
@@ -340,6 +344,7 @@ def _prefetch_snapshot(tmp_path, monkeypatch):
     (snap / "config.json").write_text(json.dumps(_small_cfg()))
     (snap / "model.safetensors").write_bytes(b"w")
     (snap / "default-voice.safetensors").write_bytes(b"v")
+    (snap / "tokenizer.model").write_bytes(b"tok")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr("tts_server.prefetch.cached_snapshot", lambda spec: str(snap))
     monkeypatch.setattr(PH, "_mlx_audio_version", lambda: "0.0.0")  # lean env: not installed
@@ -537,6 +542,7 @@ def _nine_snapshot_dir(tmp_path: Path) -> Path:
     snap = tmp_path / "snap9v"
     snap.mkdir()
     (snap / "config.json").write_text(json.dumps(_nine_cfg()))
+    (snap / "tokenizer.model").write_bytes(b"tok")
     return snap
 
 
@@ -1174,7 +1180,7 @@ def test_a_compat_view_path_with_an_at_sign_fails_loudly_and_builds_nothing(
     with pytest.raises(RuntimeError, match="XDG_CACHE_HOME"):
         PH._compat_dir_for(str(small_snapshot), "a" * 40)
     with pytest.raises(RuntimeError, match="XDG_CACHE_HOME"):
-        PH._private_compat_dir(str(small_snapshot))
+        PH._private_view_dest()
     assert not cache.exists()
 
 
@@ -1435,21 +1441,66 @@ def test_the_voice_file_rule_checks_only_the_at_sign_and_model_dirs_check_both()
 # -- snapshot_needs_compat reads only a regular config.json ----------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["fifo", "dir"])
-def test_a_non_regular_config_json_is_not_read(tmp_path, kind):
+def _non_regular_config_snapshot(tmp_path: Path, kind: str) -> Path:
     snap = tmp_path / "snap"
     snap.mkdir()
     if kind == "fifo":
         os.mkfifo(snap / "config.json")  # no writer: a blocking open would hang forever
     else:
         (snap / "config.json").mkdir()
-    result: list[bool] = []
-    t = threading.Thread(target=lambda: result.append(PC.snapshot_needs_compat(str(snap))))
-    t.daemon = True
+    return snap
+
+
+def _outcome_within(fn, timeout: float = 5.0) -> BaseException | object:
+    """``fn()``'s result or raised exception, failing the test if it blocks."""
+    out: list = []
+
+    def run():
+        try:
+            out.append(fn())
+        except BaseException as exc:  # noqa: BLE001 - the outcome under test
+            out.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
     t.start()
-    t.join(5)
-    assert not t.is_alive(), "snapshot_needs_compat blocked on a non-regular config.json"
-    assert result == [False]
+    t.join(timeout)
+    assert not t.is_alive(), "blocked on a non-regular config.json"
+    return out[0]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "dir"])
+@pytest.mark.parametrize("reader", ["probe", "pinned build", "private build"])
+def test_a_non_regular_config_json_is_refused_by_every_reader_without_blocking(
+    tmp_path, monkeypatch, kind, reader
+):
+    """Every path that reads a snapshot's config.json refuses a FIFO / dir there instead of
+    returning "no compat needed" (mlx-audio would then reopen it blocking and hang start)."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    snap = str(_non_regular_config_snapshot(tmp_path, kind))
+    call = {
+        "probe": lambda: PC.snapshot_needs_compat(snap),
+        "pinned build": lambda: PC.build_compat_dir(snap, str(tmp_path / "cache" / "v")),
+        "private build": lambda: PH._private_compat_dir(snap, PH._private_view_dest()),
+    }[reader]
+    outcome = _outcome_within(call)
+    assert isinstance(outcome, ValueError) and "not a regular file" in str(outcome)
+    assert not (tmp_path / "cache" / "v").exists()
+
+
+@pytest.mark.asyncio
+async def test_start_refuses_a_local_snapshot_with_a_fifo_config_json(seams, tmp_path):
+    snap = _non_regular_config_snapshot(tmp_path, "fifo")
+    backend = PH.PhononBackend(model=str(snap))
+    with pytest.raises(ValueError, match="not a regular file"):
+        await asyncio.wait_for(backend.start(), 5)
+    assert seams.load_calls == []  # never handed to mlx-audio's blocking open
+
+
+def test_a_missing_or_malformed_config_still_means_no_compat(tmp_path):
+    assert not PC.snapshot_needs_compat(str(tmp_path / "absent"))
+    (tmp_path / "bad").mkdir()
+    (tmp_path / "bad" / "config.json").write_bytes(b"\xff\xfe not utf-8")
+    assert not PC.snapshot_needs_compat(str(tmp_path / "bad"))
 
 
 # -- the build refuses a dangling link ------------------------------------------------------------
@@ -1457,7 +1508,7 @@ def test_a_non_regular_config_json_is_not_read(tmp_path, kind):
 
 def test_a_dangling_snapshot_link_is_refused_and_nothing_is_published(tmp_path):
     snap = _snapshot(tmp_path, _small_cfg())
-    (snap / "tokenizer.model").symlink_to(tmp_path / "gone")
+    (snap / "extra.json").symlink_to(tmp_path / "gone")
     dest = tmp_path / "cache" / "compat-x"
     with pytest.raises(ValueError, match="dangling"):
         PC.build_compat_dir(str(snap), str(dest))
@@ -1635,7 +1686,9 @@ async def test_each_local_start_builds_its_own_view_from_the_snapshot_as_it_is(
 
 def test_the_atexit_hook_removes_a_private_view(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
-    view = Path(PH._private_compat_dir(str(_snapshot(tmp_path, _small_cfg()))))
+    view = Path(
+        PH._private_compat_dir(str(_snapshot(tmp_path, _small_cfg())), PH._private_view_dest())
+    )
     assert view.is_dir()
     PH._remove_private_view(str(view))
     assert not view.exists()
@@ -1644,16 +1697,20 @@ def test_the_atexit_hook_removes_a_private_view(tmp_path, monkeypatch):
 def test_a_crashed_servers_private_view_is_swept_once_its_pid_is_dead(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     snap = _snapshot(tmp_path, _small_cfg())
-    crashed = Path(PH._private_compat_dir(str(snap)))
+    crashed = Path(PH._private_compat_dir(str(snap), PH._private_view_dest()))
     dead = crashed.with_name(crashed.name.replace(f".tmp-{os.getpid()}-", f".tmp-{_dead_pid()}-"))
     os.rename(crashed, dead)
-    live_old = Path(PH._private_compat_dir(str(snap)))  # this (live) process's own view
+    live_old = Path(
+        PH._private_compat_dir(str(snap), PH._private_view_dest())
+    )  # this (live) process's own view
     for d in (dead, live_old):
         _age(d, PH._STALE_TMP_AGE_S + 60)
-    young = Path(PH._private_compat_dir(str(snap)))
+    young = Path(PH._private_compat_dir(str(snap), PH._private_view_dest()))
     young_dead = young.with_name(young.name.replace(f".tmp-{os.getpid()}-", f".tmp-{_dead_pid()}-"))
     os.rename(young, young_dead)
-    current = Path(PH._private_compat_dir(str(snap)))  # its sweep runs first
+    current = Path(
+        PH._private_compat_dir(str(snap), PH._private_view_dest())
+    )  # its sweep runs first
     assert not dead.exists()  # dead pid + older than the age gate
     assert live_old.is_dir() and young_dead.is_dir() and current.is_dir()
 
@@ -1663,7 +1720,7 @@ def test_a_failed_private_build_leaves_nothing(tmp_path, monkeypatch):
     snap = tmp_path / "empty"
     snap.mkdir()  # no config.json
     with pytest.raises(OSError):
-        PH._private_compat_dir(str(snap))
+        PH._private_compat_dir(str(snap), PH._private_view_dest())
     assert _private_views(tmp_path / "xdg" / "pipecat-tts-server" / "phonon") == []
 
 
@@ -1673,3 +1730,263 @@ def test_prefetch_of_a_local_small_snapshot_builds_nothing(tmp_path, monkeypatch
     events: list[dict] = []
     PH.prefetch_finalize(str(snap), events.append)
     assert events == [] and not (tmp_path / "xdg").exists()
+
+
+# -- a partial snapshot is never published (huggingface_hub returns one offline) -----------------
+
+
+def _complete_snapshot(tmp_path: Path, kind: str) -> Path:
+    """A snapshot holding every file the loader reads: ``small`` (8m/15m) or ``nine`` (9v)."""
+    if kind == "small":
+        return _snapshot(tmp_path, _small_cfg())
+    return _real_9v_snapshot(tmp_path)
+
+
+# (model kind, file a partial download lacks)
+_PARTIAL_CELLS = [
+    ("small", "model.safetensors"),
+    ("small", "default-voice.safetensors"),
+    ("small", "tokenizers"),
+    ("nine", "model.safetensors"),
+    ("nine", "tokenizers"),
+]
+
+
+def _drop(snap: Path, missing: str) -> None:
+    for name in ("tokenizer.json", "tokenizer.model") if missing == "tokenizers" else (missing,):
+        (snap / name).unlink(missing_ok=True)
+
+
+def _build(path_kind: str, snap: Path, tmp_path: Path) -> Path:
+    if path_kind == "pinned":
+        return Path(PH._compat_dir_for(str(snap), _SHA_8M))
+    return Path(PH._private_compat_dir(str(snap), PH._private_view_dest()))
+
+
+@pytest.mark.parametrize("path_kind", ["pinned", "private"])
+@pytest.mark.parametrize(("kind", "missing"), _PARTIAL_CELLS)
+def test_a_partial_snapshot_is_refused_and_the_completed_one_then_builds(
+    tmp_path, monkeypatch, path_kind, kind, missing
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    _stub_split(monkeypatch)
+    snap = _complete_snapshot(tmp_path, kind)
+    complete = {p.name: p.read_bytes() for p in snap.iterdir()}
+    _drop(snap, missing)
+    with pytest.raises(ValueError, match="incomplete"):
+        _build(path_kind, snap, tmp_path)
+    cache = tmp_path / "xdg" / "pipecat-tts-server" / "phonon"
+    assert _ls(cache) == []  # no view, no temp dir, no private view
+    for name, data in complete.items():  # a later online start completes the snapshot ...
+        (snap / name).write_bytes(data)
+    view = _build(path_kind, snap, tmp_path)  # ... and gets a complete view, not a stale one
+    names = set(os.listdir(view))
+    assert {"config.json", "model.safetensors", "default-voice.safetensors"} <= names
+    assert names & {"tokenizer.json", "tokenizer.model"}
+
+
+def test_a_weights_link_into_a_missing_blob_counts_as_missing(tmp_path, monkeypatch):
+    _stub_split(monkeypatch)
+    snap = _real_9v_snapshot(tmp_path)
+    (snap / "model.safetensors").unlink()
+    (snap / "model.safetensors").symlink_to(tmp_path / "blob.incomplete")
+    with pytest.raises(ValueError, match="incomplete"):
+        PC.build_compat_dir(str(snap), str(tmp_path / "cache" / "v"))
+    assert not (tmp_path / "cache" / "v").exists()
+
+
+def test_the_tokenizer_the_config_names_satisfies_the_check(tmp_path):
+    snap = _snapshot(tmp_path, {**_small_cfg(), "tokenizer_name": "custom.model"})
+    (snap / "tokenizer.model").rename(snap / "custom.model")
+    PC.build_compat_dir(str(snap), str(tmp_path / "cache" / "v"))
+    assert (tmp_path / "cache" / "v" / "custom.model").is_symlink()
+
+
+# -- a published dir is on disk before its name is --------------------------------------------
+
+
+def _durability_log(monkeypatch, *mods) -> list[tuple[str, str]]:
+    log: list[tuple[str, str]] = []
+    real_rename = os.rename
+
+    def rename(src, dst, *a, **k):
+        log.append(("rename", str(dst)))
+        return real_rename(src, dst, *a, **k)
+
+    monkeypatch.setattr(PC, "fsync_path", lambda p: log.append(("fsync", str(p))))
+    for mod in mods:
+        monkeypatch.setattr(mod.os, "rename", rename)
+    return log
+
+
+@pytest.mark.parametrize("kind", ["small", "nine"])
+def test_every_generated_file_and_dir_is_flushed_before_the_rename(tmp_path, monkeypatch, kind):
+    _stub_split(monkeypatch)
+    snap = _complete_snapshot(tmp_path, kind)
+    dest = tmp_path / "cache" / "v"
+    log = _durability_log(monkeypatch, PC)
+    PC.build_compat_dir(str(snap), str(dest))
+    rename_at = log.index(("rename", str(dest)))
+    synced_before = {Path(p) for op, p in log[:rename_at] if op == "fsync"}
+    tmp = next(p for p in synced_before if PC.TMP_NAME_RE.fullmatch(p.name))
+    for path in dest.rglob("*"):
+        built = tmp / path.relative_to(dest)
+        if path.is_symlink():
+            assert built not in synced_before  # snapshot links are never opened
+        else:
+            assert built in synced_before, built
+    assert tmp in synced_before
+    assert log[rename_at + 1 :] == [("fsync", str(dest.parent))]  # the new name itself
+
+
+def test_a_reused_view_is_not_flushed_again(tmp_path, monkeypatch):
+    snap = _snapshot(tmp_path, _small_cfg())
+    dest = tmp_path / "cache" / "v"
+    PC.build_compat_dir(str(snap), str(dest))
+    log = _durability_log(monkeypatch, PC)
+    PC.build_compat_dir(str(snap), str(dest))
+    assert log == []
+
+
+def test_the_quantized_dir_is_flushed_before_its_rename_too(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+
+    def quantize(snapshot, dest, bits):
+        os.makedirs(dest)
+        Path(dest, "model.safetensors").write_bytes(b"q")
+
+    monkeypatch.setattr(PH, "_quantize", quantize)
+    log = _durability_log(monkeypatch, PH)
+    final = Path(PH._ensure_quantized(str(tmp_path), "a" * 40, 8))
+    rename_at = log.index(("rename", str(final)))
+    before = [p for op, p in log[:rename_at] if op == "fsync"]
+    assert any(p.endswith("model.safetensors") for p in before)
+    assert log[rename_at + 1 :] == [("fsync", str(final.parent))]
+
+
+@pytest.mark.parametrize("full_fsync", ["ok", "rejected", "absent"])
+@pytest.mark.parametrize("plain_fsync", ["ok", "rejected"])
+def test_fsync_path_prefers_full_fsync_and_never_fails_the_build(
+    tmp_path, monkeypatch, full_fsync, plain_fsync
+):
+    import fcntl
+
+    calls: list[str] = []
+
+    def fake_fcntl(fd, op, *a):
+        calls.append("full")
+        if full_fsync == "rejected":
+            raise OSError(45, "not supported")
+
+    def fake_fsync(fd):
+        calls.append("plain")
+        if plain_fsync == "rejected":
+            raise OSError(22, "invalid")
+
+    monkeypatch.setattr(fcntl, "fcntl", fake_fcntl)
+    if full_fsync == "absent":
+        monkeypatch.delattr(fcntl, "F_FULLFSYNC", raising=False)
+    elif not hasattr(fcntl, "F_FULLFSYNC"):
+        monkeypatch.setattr(fcntl, "F_FULLFSYNC", 51, raising=False)
+    monkeypatch.setattr(PC.os, "fsync", fake_fsync)
+    f = tmp_path / "f"
+    f.write_bytes(b"x")
+    PC.fsync_path(f)  # never raises
+    PC.fsync_path(tmp_path)
+    PC.fsync_path(tmp_path / "absent")
+    expect = (
+        ["full"]
+        if full_fsync == "ok"
+        else (["plain"] if full_fsync == "absent" else ["full", "plain"])
+    )
+    assert calls == expect * 2
+
+
+# -- close() resets per-model state, so the next start() sees only the new model -------------------
+
+
+def _write_model(snap: Path, kind: str) -> None:
+    """Replace the local snapshot at ``snap`` with a ``nine`` / ``small`` / ``flat`` model."""
+    shutil.rmtree(snap, ignore_errors=True)
+    snap.mkdir()
+    cfg = {"nine": _nine_cfg(), "small": _small_cfg(), "flat": _flat_31m_cfg()}[kind]
+    (snap / "config.json").write_text(json.dumps(cfg))
+    for name in ("model.safetensors", "default-voice.safetensors", "tokenizer.model"):
+        if not (kind == "nine" and name == "default-voice.safetensors"):
+            (snap / name).write_bytes(b"x")
+
+
+_EXPECTED_VOICES = {
+    "nine": [slug for slug, _v in PH._NINE_VOICES],
+    "small": ["default"],
+    "flat": ["default", "zoey"],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(a, b) for a in _EXPECTED_VOICES for b in _EXPECTED_VOICES if a != b],
+)
+async def test_a_restarted_backend_advertises_only_the_new_models_voices(
+    seams, tmp_path, monkeypatch, first, second
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey")
+    _stub_split(monkeypatch)
+    monkeypatch.setattr(PC, "load_voice_vectors", lambda path: list(range(9)))
+    monkeypatch.setattr(PH, "_load_model_compat", lambda path: _VoiceModel())
+    seams.model = _VoiceModel()
+    snap = tmp_path / "local-model"
+    backend = PH.PhononBackend(model=str(snap))
+    for kind in (first, second):
+        _write_model(snap, kind)
+        await backend.start()
+        assert backend.voices() == _EXPECTED_VOICES[kind]
+        assert bool(backend._voice_index) == (kind == "nine")
+        assert backend._compat_loaded == (kind != "flat")
+        await backend.close()
+    assert backend._voice_vectors is None and backend._base_cond is None
+
+
+# -- a cancelled start() never strands its private view ------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["close", "atexit"])
+@pytest.mark.parametrize("build_ok", [True, False])
+async def test_a_private_view_built_after_start_was_cancelled_is_still_removed(
+    seams, small_snapshot, monkeypatch, tmp_path, cleanup, build_ok
+):
+    registered: list = []
+    monkeypatch.setattr(PH.atexit, "register", registered.append)
+    monkeypatch.setattr(PH.atexit, "unregister", registered.remove)
+    started, release = threading.Event(), threading.Event()
+    real = PC.build_private_view
+
+    def slow_build(snapshot, dest):
+        started.set()
+        release.wait(10)
+        if not build_ok:
+            raise RuntimeError("build failed")
+        return real(snapshot, dest)
+
+    monkeypatch.setattr(PC, "build_private_view", slow_build)
+    backend = PH.PhononBackend(model=str(small_snapshot))
+    task = asyncio.create_task(backend.start())
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cache = tmp_path / "xdg" / "pipecat-tts-server" / "phonon"
+    if cleanup == "close":
+        asyncio.get_running_loop().call_later(0.05, release.set)  # the worker is still running
+        await backend.close()
+        assert registered == []
+    else:
+        release.set()
+        await asyncio.wait({backend._private_build})  # the worker finishes after start() left
+        (hook,) = registered
+        hook()  # what the interpreter runs at exit
+    assert _private_views(cache) == []

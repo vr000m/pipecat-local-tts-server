@@ -30,7 +30,7 @@ compare against Kokoro. (Those are `streaming:true`, so also watch `ttfb_s` —
 sub-segment streaming should drop time-to-first-byte well below `wall_s`.)
 
 ### `kokoro_generate_split.py` — acoustic vs vocoder split (Kokoro-specific)
-Hooks mlx-audio 0.4.4 internals (`kokoro.Model.__call__`,
+Hooks mlx-audio internals (`kokoro.Model.__call__`,
 `istftnet.Decoder.__call__`) to attribute generate() wall time to the **acoustic
 model** (ALBERT + ProsodyPredictor + TextEncoder) vs the **istftnet vocoder**.
 Tells us whether the ~12x is a fixable inefficiency or the model's floor.

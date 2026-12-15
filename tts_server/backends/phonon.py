@@ -355,11 +355,13 @@ def _ensure_quantized(snapshot_path: str, sha: str, bits: int) -> str:
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         _quantize(snapshot_path, str(tmp), bits)
+        phonon_compat.sync_tree(tmp)
         try:
             os.rename(tmp, final)
         except OSError:
             if not final.is_dir():  # not a lost race: a real failure
                 raise
+        phonon_compat.fsync_path(final.parent)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return str(final)
@@ -452,13 +454,20 @@ def _compat_dir_for(snapshot: str, sha: str) -> str:
     return phonon_compat.build_compat_dir(snapshot, str(dest))
 
 
-def _private_compat_dir(snapshot: str) -> str:
-    """Build this process's private compat view of the unpinned local ``snapshot`` (never
-    cached: the snapshot may be edited at any time). The caller removes it when it stops."""
+def _private_view_dest() -> str:
+    """A fresh path for this process's private compat view, checked for loader-breaking
+    characters. No I/O: ``start()`` takes it (and registers its removal) before the build."""
     dest = phonon_compat.private_view_path(_phonon_cache())
     _require_loader_path(str(dest), "the compat view path", _FIX_XDG)
-    _sweep_stale_tmp(dest.parent)  # also reclaims a crashed server's private view
-    return phonon_compat.build_private_view(snapshot, str(dest))
+    return str(dest)
+
+
+def _private_compat_dir(snapshot: str, dest: str) -> str:
+    """Build this process's private compat view of the unpinned local ``snapshot`` into ``dest``
+    (``_private_view_dest``; never cached: the snapshot may be edited at any time). The caller
+    removes it when it stops."""
+    _sweep_stale_tmp(Path(dest).parent)  # also reclaims a crashed server's private view
+    return phonon_compat.build_private_view(snapshot, dest)
 
 
 def _remove_private_view(path: str) -> None:
@@ -665,6 +674,7 @@ class PhononBackend:
         # the atexit hook that removes it if the process ends without ``close()``.
         self._private_view: str | None = None
         self._private_view_atexit: Any = None
+        self._private_build: asyncio.Future | None = None
         self._languages: list[str] = list(_STATIC_LANGUAGES)
 
     # -- startup ----------------------------------------------------------------
@@ -713,12 +723,18 @@ class PhononBackend:
                     None, lambda: _compat_dir_for(local_path, pin[1])
                 )
             else:
-                compat_path = await loop.run_in_executor(
-                    None, lambda: _private_compat_dir(local_path)
-                )
-                self._private_view = compat_path
-                self._private_view_atexit = functools.partial(_remove_private_view, compat_path)
+                # Owned (close + atexit) before the build is dispatched: a cancelled start()
+                # cannot stop the worker thread, which may still create the view afterwards.
+                dest = _private_view_dest()
+                self._private_view = dest
+                self._private_view_atexit = functools.partial(_remove_private_view, dest)
                 atexit.register(self._private_view_atexit)
+                self._private_build = loop.run_in_executor(
+                    None, lambda: _private_compat_dir(local_path, dest)
+                )
+                # Shielded so that cancelling start() leaves this future running: close()
+                # waits on it before it removes the view.
+                compat_path = await asyncio.shield(self._private_build)
             logger.info("phonon: loading through the small-model compat shim (%s)", compat_path)
             self._compat_loaded = True
             self._loaded_model = await loop.run_in_executor(
@@ -963,6 +979,14 @@ class PhononBackend:
 
     async def close(self) -> None:
         self._loaded_model = None
+        # Per-model state: a later start() of this backend may load a different model.
+        self._voice_index = {}
+        self._voice_vectors = self._base_cond = None
+        self._compat_loaded = False
+        self._voice_paths = {phonon_voices.DEFAULT_VOICE: None}
+        build, self._private_build = self._private_build, None
+        if build is not None:
+            await asyncio.wait({build})  # never raises; the build's own error was start()'s
         if self._private_view is not None:
             _remove_private_view(self._private_view)
             atexit.unregister(self._private_view_atexit)

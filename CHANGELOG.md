@@ -22,40 +22,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Gated, fp only, same 45 s chunk ceiling as the 31M. 8m/15m are CC-BY-NC-4.0 with the
   `default` voice only; 9v declares no license and advertises 9 named voices (reuben,
   sterling, russell, toby, harper, tilly, marlowe, brooklyn, freya). A gated-repo failure in
-  `serve` now names the fix (`hf auth login`).
-  - A loader shim (`tts_server/backends/phonon_compat.py`) handles their `decoder_dimension`
-    config, which mlx-audio 0.6.11 cannot load. A leading `~` in `--model` is expanded before
-    the compat check.
-  - `prefetch` prebuilds the compat view of a pinned alias (no new event; a failure,
-    including mlx-audio not being installed there, is a `warning`, and `serve` builds it
-    instead). An unpinned local snapshot gets nothing from `prefetch`.
-  - A pinned alias's view lives in `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` as
-    `compat-<sha12>-mlxaudio<ver>-f<format>`: the snapshot at a pinned revision never changes,
-    so the view is built once (into an empty temp dir, renamed into place under one shared
-    `.compat.lock`) and reused as is. Nothing deletes, moves or rebuilds a published view; one
-    superseded by a pin bump, an mlx-audio upgrade or a compat-format bump stays until removed
-    by hand (`rm -rf` the old `compat-*` dir while no `phonon-8m` / `15m` / `9v` server runs;
-    a `phonon-9v` view is about 25 MB).
-  - An unpinned local `--model <dir>` of one of these checkpoints gets a private view per
-    `serve` process (`.compat-local.tmp-<pid>-<ns>`), removed on shutdown; a crashed server's
-    view is reclaimed by the stale temp-dir sweep. Editing a linked file in place while a
-    server runs is the operator's responsibility.
-  - `phonon-9v` maps voice names with the voice ids written into the view when its vectors
-    were split, not the snapshot's current config.
-  - A snapshot with a dangling link, entries that collide with the view's generated files, or
-    a second top-level `*.safetensors` next to the 9v weights, is refused. A `voices/` or
-    `embeddings/` directory in a 9v snapshot is not linked into the view (it would override
-    the generated default voice).
-  - A compat view, quantized-model or unpinned local model path containing `@`, `[`, `]`, `*`
-    or `?` fails `serve` at start with a message naming `XDG_CACHE_HOME` or the model path
-    (mlx-audio mishandles these paths). In `prefetch` only the compat-view prebuild degrades
-    to a `warning`; a quantized-model path like that is a fatal `error` event. A voice file
-    whose path contains `@` is skipped with a warning (glob characters are fine there).
-  - The stale temp-dir sweep keeps a `.compat-*.tmp-*` or quantize build dir, or a private
-    view, whose process is still alive or whose newest entry changed within 600 s.
-- `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m` / `phonon-15m` (`default` voice only)
-  and `phonon-9v` (fixed nine voices); it still applies to the `phonon` backend and its
-  `phonon-q8` / `phonon-q4` aliases.
+  `serve` now names the fix (`hf auth login`). Details are in
+  [docs/backends.md](docs/backends.md#phonon-capabilities-and-voice-selection).
+  - A loader shim (`tts_server/backends/phonon_compat.py`) loads them on mlx-audio 0.6.11. It
+    handles the 8m/15m `mimi.decoder_dimension` config and the 9v `voice_name` lookup
+    conditioner. The 9v Mimi config stays flat. A leading `~` in `--model` is expanded first.
+  - A pinned alias builds its compat view once, under
+    `$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha12>-mlxaudio<ver>-f<format>`. A pin
+    bump, an mlx-audio upgrade or a compat-format bump gets a new view. The old one stays until
+    you remove it by hand. A partial snapshot (Hugging Face can return one offline) fails the
+    start instead of caching a broken view.
+  - `prefetch` prebuilds that view. A failure is a `warning`, and `serve` builds it instead.
+  - An unpinned local `--model <dir>` gets a private view per `serve` process, removed on
+    shutdown.
+  - A model, quantized-model or compat-view path containing `@`, `[`, `]`, `*` or `?` fails
+    `serve` at start, naming `XDG_CACHE_HOME` or the model path.
+- `PIPECAT_TTS_PHONON_VOICES` is ignored for `phonon-8m`, `phonon-15m` and `phonon-9v`; it still
+  applies to the `phonon` backend and its `phonon-q8` / `phonon-q4` aliases.
 - Client integration guide with a standalone Python WAV example, Pipecat adapter setup,
   capability discovery, and persistent-connection recovery guidance.
 
