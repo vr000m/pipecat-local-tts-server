@@ -103,6 +103,32 @@ GitHub Release is *published*: it builds the sdist + wheel, fails if the release
 tag does not match the `pyproject` version, then publishes to PyPI via Trusted
 Publishing (OIDC — no token). A plain merge or tag push does not trigger it.
 
+## Dependency updates
+
+Dependabot (`.github/dependabot.yml`) runs on Friday mornings, so a bump can be tried over the
+weekend. It opens one `uv.lock` refresh PR per group: the MLX stack (`mlx`, `mlx-metal`,
+`mlx-audio`, `mlx-lm`) and the Hugging Face stack (`huggingface-hub`, `transformers`,
+`tokenizers`, `sentencepiece`), plus `websockets`, `numpy` and `ruff`, and a PR per outdated
+GitHub Action. It uses `lockfile-only`, so it stays inside the ranges in `pyproject.toml` and
+never edits them.
+
+Dependabot cannot move an exact pin. The runtime pins are exact on purpose (the TTS API drifts
+between mlx-audio releases), so `.github/workflows/pinned-deps.yml` runs
+`scripts/check_pinned_deps.py` on Friday and keeps one `pinned-deps` issue listing the `==` pins
+PyPI has moved past (`mlx-audio`, `pipecat-ai`); it closes the issue when they match. Raise those
+by hand. A bump PR is a prompt to verify, not a merge button: CI runs the unit suite and the
+import checks, never synthesis. Before merging an MLX-stack lock PR, or after raising the
+`mlx-audio` pin:
+
+1. Diff the new mlx-audio against the pinned one for the modules the backends use
+   (`pip download mlx-audio==<new> --no-deps`, then `diff -r` of `mlx_audio/tts/models/<name>`);
+   Phonon runs on `pocket_tts`.
+2. `uv run pytest` and `uv run python scripts/verify_mlx_tts_api.py`.
+3. `just smoke-<backend>` for every backend whose module changed (all of them when unsure;
+   `just smoke-phonon --model phonon-4.5m` also covers a small model).
+4. Move the "pinned to" / "verified on" comments in `pyproject.toml` and the version strings in
+   the docs: Dependabot edits `uv.lock` only, not prose.
+
 ## justfile recipes (macOS operator surface)
 
 | Recipe | Action |

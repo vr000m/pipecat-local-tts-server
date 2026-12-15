@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all gated and CC-BY-NC-4.0, pinned, with the same ~45 s chunk ceiling (564 frames) as the 31M.
   The 4.5M model advertises the voice names its own lookup table holds.
 - `tests/smoke/run_smoke.sh` takes `--model <id>`.
+- Friday Dependabot lock-file PRs (`.github/dependabot.yml`, `lockfile-only`) for the MLX stack, the
+  Hugging Face stack, `websockets`, `numpy`, `ruff` and GitHub Actions. A `pinned-deps` workflow
+  (`scripts/check_pinned_deps.py`) keeps one issue open listing the exact `==` pins (`mlx-audio`,
+  `pipecat-ai`) that PyPI has moved past; the bump checklist is in AGENTS.md.
 
 ### Removed
 
