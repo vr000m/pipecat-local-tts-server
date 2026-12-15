@@ -67,7 +67,7 @@ The base package is the lean client install. From a checkout,
 framework dependency; the adapter itself remains a source file. See
 [Client integration](clients.md#use-the-pipecat-adapter). Model extras are
 Apple-Silicon MLX runtimes; `tone` stays dependency-free for protocol testing.
-Every model extra pins `mlx-audio==0.6.11`. Kokoro also installs `misaki[en]`,
+Every model extra pins `mlx-audio==0.6.12`. Kokoro also installs `misaki[en]`,
 whose G2P stack brings heavier packages such as spaCy, num2words, and Torch;
 Voxtral TTS additionally installs `mistral-common[audio]`. These dependencies
 remain isolated from the lean base by design.
@@ -107,10 +107,10 @@ Operators are responsible for honouring each model's license.
 > (their Hugging Face card metadata as of 2026-10-21, recorded in the Phonon dev plan's
 > Phase 0 findings; re-check the cards before relying on it); they are not supported
 > here. The backend serves the 31M English model plus the gated small checkpoints
-> `phonon-8m`, `phonon-15m` and `phonon-9v` (see Small models below).
+> `phonon-4.5m`, `phonon-6.8m` and `phonon-13.3m` (see Small models below).
 
 > Capability/latency figures in the per-backend sections below were measured on
-> mlx-audio 0.4.4; the pin is now 0.6.11. In the A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11)
+> mlx-audio 0.4.4; the pin is now 0.6.12 (0.6.11 -> 0.6.12 only reworks the `pocket_tts` module Phonon runs on, and was checked with the phonon and pocket_tts smokes). In the A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11)
 > no backend got slower in steady-state TTFB/RTF (`qwen3_tts` 0.55 -> 0.47 RTF, 0.24 -> 0.21 s
 > TTFB; `kokoro` RTF 0.04 -> 0.03) except `dia`, ~1.4x slower RTF on 0.6.11. `voxtral_tts` and `fish_tts` were measured on
 > 0.6.11 only (see the [profiling results](../scripts/profiling/README.md)).
@@ -184,10 +184,10 @@ re-measurement; the earlier "≈ tens of seconds" figure was a bridge-bug artifa
 ## Phonon capabilities and voice selection
 
 `phonon` is `streaming:true`, 24 kHz, `languages: ["en"]`, `max_text_chars: 2000`,
-with `default` (the model's own shipped voice) always advertised, except for `phonon-9v`
+with `default` (the model's own shipped voice) always advertised, except for `phonon-4.5m`
 (nine named voices, no `default`); `voice_count` is
 `default` plus the enabled voices that resolved (1 when `PIPECAT_TTS_PHONON_VOICES` is
-unset), except `phonon-8m` / `phonon-15m` (always 1) and `phonon-9v` (always 9, whatever
+unset), except `phonon-6.8m` / `phonon-13.3m` (always 1) and `phonon-4.5m` (always 9, whatever
 `PIPECAT_TTS_PHONON_VOICES` says). Latency/RTF: see the [profiling results](../scripts/profiling/README.md).
 
 **Keep sentences short.** mlx-audio generates per sentence and never splits inside
@@ -203,7 +203,7 @@ depends on the words). Punctuated text is unaffected: in the Phase 0 gate
 2008-character, 376-word commit returned the full 112.4 s.
 `max_text_chars` does not guard this, so chunk text at sentence boundaries. The guard is
 on only for a pinned model revision with a measured ceiling (the default repo id, the `phonon` /
-`phonon-q8` / `phonon-q4` aliases and the small `phonon-8m` / `phonon-15m` / `phonon-9v`
+`phonon-q8` / `phonon-q4` aliases and the small `phonon-4.5m` / `phonon-6.8m` / `phonon-13.3m`
 aliases). It starts OFF, with a warning, for an unpinned `--model` (another
 repo id or a local path), for a pinned repo or revision without a measured ceiling, and
 when the installed mlx-audio lacks the chunk method; the ~45 s ceiling was measured only
@@ -226,127 +226,45 @@ more than ten minutes old. The server reports the alias you passed as its `model
 uv run python -m tts_server serve --backend phonon --model phonon-q8
 ```
 
-**Small models.** `--model phonon-8m`, `phonon-15m` and `phonon-9v` serve smaller Gradium
-checkpoints
-([`gradium/phonon-c39ba90f.50`](https://huggingface.co/gradium/phonon-c39ba90f.50), 10.8M
-parameters; [`gradium/phonon-e73abf82.50`](https://huggingface.co/gradium/phonon-e73abf82.50),
-17.3M; [`gradium/phonon-hda192pw.15`](https://huggingface.co/gradium/phonon-hda192pw.15), 8.3M),
-pinned like the 31M and fp only. Things to know:
+**Small models.** `--model phonon-4.5m`, `phonon-6.8m` and `phonon-13.3m` serve the smaller
+Gradium checkpoints
+([`gradium/phonon-4.5m-en-9voices`](https://huggingface.co/gradium/phonon-4.5m-en-9voices),
+[`gradium/phonon-6.8m-en`](https://huggingface.co/gradium/phonon-6.8m-en),
+[`gradium/phonon-13.3m-en`](https://huggingface.co/gradium/phonon-13.3m-en)), pinned like the
+31M and fp only. mlx-audio 0.6.12 loads them natively, from the pinned snapshot path, exactly as
+it loads the 31M. Things to know:
 
 - **Gated and non-commercial.** All three repos are gated (accept the terms on the model page,
   then `hf auth login` or set `HF_TOKEN` for the account that accepted them; `serve` fails
-  with that hint otherwise, and `prefetch` shows Hugging Face's own gated-repo error). The 8m and
-  15m weights are CC-BY-NC-4.0; the 9v repo declares no license, so check its terms before
-  commercial use. The server logs a warning at start for each.
-- **`default` voice only (8m / 15m).** Each of those two repos ships one
-  `default-voice.safetensors` (`phonon-9v` ships none: the compat build writes an empty
-  placeholder, and it advertises nine named voices instead, below); the 31M voice
-  catalog was built for a different speaker space and is not verified against these models, so
-  `PIPECAT_TTS_PHONON_VOICES` is ignored for all three. This is a deliberately conservative
-  rule, not a model limit: a catalog voice is a speaker latent projected by the model's own
-  speaker projection, so advertising one on a model it was not built for would promise audio
-  nobody has checked. Enabling them is a decision to take once a catalog voice has been
-  verified (intelligibility and speaker identity) against that model. The checkpoints have no speaker encoder, so
-  they cannot clone from audio; a precomputed speaker latent in the same format
-  (`speaker_wavs`, `[1, 512, 125]`) is the shape a future custom-voice hook would take.
-- **Compat shim.** The 8m and 15m configs carry `mimi.decoder_dimension`, which mlx-audio 0.6.x
-  cannot load. The 9v config has no `mimi.decoder_dimension` (verified against the pinned
-  config, 2026-12): its `voice_name` conditioner, which mlx-audio does not implement, is what
-  triggers the shim, and the Mimi section is left flat. `tts_server/backends/phonon_compat.py`
-  rewrites the config into a view of the snapshot: the rewritten `config.json` (and, for
-  `phonon-9v`, the generated files below) plus a symlink to every other snapshot entry. The
-  build patches two mlx-audio spots only while the model loads, and the weight load stays
-  strict, so a future mlx-audio change fails loudly instead of loading wrong. Remove the shim
-  once mlx-audio supports the config.
-  - **Pinned aliases** (`phonon-8m` / `15m` / `9v`) get a cached view at
-    `$XDG_CACHE_HOME/pipecat-tts-server/phonon/compat-<sha12>-mlxaudio<ver>-f<format>`
-    (`<sha12>` is the first 12 characters of the pinned sha). A Hugging Face snapshot at a
-    revision never changes, so the view depends only on the pin, the mlx-audio version and
-    the compat format: it is built once, into an empty temp dir, and renamed into place under
-    one lock file per cache dir (`.compat.lock`, kept). The build refuses a partial snapshot
-    (no weights, no tokenizer, or for 8m / 15m no `default-voice.safetensors`), as Hugging Face
-    can return one offline. A snapshot without `config.json` is incomplete too. The check
-    names the files mlx-audio 0.6.11 opens, in its order. The tokenizer is the first file
-    found of `tokenizer.json` (the lookup table's path for these configs), the config's
-    `tokenizer_name`, `tokenizer.model` and `tokenizer.json`. That name must be a relative
-    path in normal form inside the snapshot (no `.`, `..` or `//` part). The loader joins it
-    as written, so any other form is refused. A tokenizer that would resolve to a file the
-    build writes, such as `default-voice.safetensors` in a 9v view, is refused. The default
-    voice is a `default.safetensors` in `voices/` or `embeddings/` if one exists, else
-    `default-voice.safetensors`. `serve`, `prefetch` and `prefetch --check` run the same
-    test, and both prefetch modes report such a snapshot as `cached: false`. The build flushes every file and directory of the view to disk before the
-    rename. An error while scanning or flushing fails the build, for example `EIO` or
-    `ENOSPC`. Only `EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `ENOTTY` and `ENODEV` are let through: they mean
-    the filesystem cannot flush. After the rename the parent directory is flushed too, best
-    effort; a failure there is ignored. A directory at that name is therefore complete and
-    is reused as is; a failed or interrupted build publishes nothing. Nothing ever
-    deletes, moves or rebuilds a published view (a running server re-reads
-    `default-voice.safetensors` through it on every utterance). A superseded view can only come
-    from a pin bump, an mlx-audio upgrade or a compat-format bump; it is never deleted
-    automatically and is safe to remove by hand (`rm -rf` the old `compat-*` dir under the
-    phonon cache dir) while no `phonon-8m` / `phonon-15m` / `phonon-9v` server is running (a
-    `phonon-9v` view is about 25 MB). Two Hugging Face caches holding the same pin share the
-    one view, which links into the cache that built it by absolute path. If that cache is
-    moved or deleted, every later start of that alias fails to load, and nothing rebuilds the
-    view. To fix it, delete that one `compat-*` dir; the next start rebuilds it.
-  - **An unpinned local `--model <dir>`** holding one of these checkpoints (a leading `~` is
-    expanded first, as mlx-audio does) may be edited at any time, so its view is never cached:
-    each `serve` process builds a private view in a hidden `.compat-local.tmp-<pid>-<ns>` dir,
-    uses it while it runs and removes it on shutdown, at exit, or when its start fails or is
-    cancelled. If the supervisor quits while a start is loading, the process exits at once and
-    the dir stays until a later start sweeps it. A start cancelled mid-build, mid-load or mid-warmup removes the dir once
-    the last startup thread using it ends; no further `close()` is needed. A second start
-    without `close()` removes the first start's view. Every dir a view build or a
-    quantization creates has mode `0700`, whatever the umask. `prefetch` builds nothing for it. Editing a linked file in place while a server runs is the operator's
-    responsibility: the server reads the edited file.
-  - **Build safety.** The build writes all of its own files into the empty dir before linking
-    any snapshot entry, and a link never overwrites, so it never writes through a snapshot
-    symlink or into the Hugging Face blobs. A hostile or ambiguous snapshot fails the build
-    (`ValueError`, so `serve` fails loudly): a dangling link, a `weights_name` that is not a
-    plain `*.safetensors` basename or collides with a generated file, a snapshot entry whose
-    name equals a generated one ignoring case and Unicode normalisation
-    (`Default-Voice.safetensors`, `cond`, ...), or, for `phonon-9v`, any top-level
-    `*.safetensors` besides the weights file (mlx-audio merges every one in the dir, which would
-    bring the `voice_name` tensors back). For `phonon-9v` a snapshot's `voices/` and
-    `embeddings/` directories (any case) are not linked: mlx-audio looks a `default` voice up
-    there before the generated `default-voice.safetensors`, so one would replace the empty
-    prompt for all nine voices. `serve` reads the voice ids from `cond/voice_ids.json`, written
-    in the view when its vectors were split, never from the live snapshot config. It reads them
-    only from a `cond` dir the build itself wrote. An 8m / 15m view links the snapshot's own
-    `cond` entry, if any, and never reads it.
-  - **Unusable paths.** A cache root whose path contains `@` or a glob character (`[`, `]`,
-    `*`, `?`; `XDG_CACHE_HOME=/Volumes/x@y/cache`) fails `serve` at start with a message naming
-    `XDG_CACHE_HOME`, and so does the quantized-model dir under it and an unpinned local
-    `--model` path (the message names the path); `prefetch` reports a compat-view path like
-    that as a `warning` event, and a quantized-model path like that as an `error`. A voice
-    file whose path contains `@` is skipped with a warning (glob characters are fine there:
-    mlx-audio opens a voice file as given). mlx-audio 0.6.11 decides whether a voice or the
-    view's `default-voice.safetensors` is a `.safetensors` file by looking before the first
-    `@`, so every utterance would otherwise fail while warmup only logs, and it finds a model
-    dir's weights with `glob` on the unescaped path, so `serve` would report missing weights.
-    A snapshot `config.json` that is not a regular file (a FIFO or a directory) fails `serve`
-    at start and `prefetch` for a local `--model`. mlx-audio would otherwise open it blocking
-    and hang.
-  - **Temp dirs.** The stale-temp sweep that covers quantize builds also removes abandoned
-    compat build dirs (`.compat-*.tmp-*`) and a crashed server's private view, but skips a dir
-    whose process (the pid in its name) is still alive and a dir whose newest entry changed
-    within the last 10 minutes (600 s, a chosen value). It checks that pid on its own host
-    only, so keep the phonon cache dir host-local. On a cache shared between hosts (e.g.
-    NFS), one host can remove a private view that a server on another host still uses.
-- **`phonon-9v` has 9 built-in voices instead.** Its voice is a lookup table (not a speaker
-  latent), advertised as `reuben`, `sterling`, `russell`, `toby` (male) and `harper`, `tilly`,
-  `marlowe`, `brooklyn`, `freya` (female), with no `default`; a client that names no voice gets
-  `reuben`. The card declares no license (the server warns at start; check the terms before
-  commercial use). Its lookup is a constant vector, so the compat view drops it from the weights,
-  precomputes one vector per voice and the backend selects it per utterance under the Metal
-  lock. Checked 2026-12-14: male voices measure F0 116-132 Hz, female 171-194 Hz, matching the
-  card; four voices transcribe back at word similarity 1.00. It cannot import custom voices.
-- **Same 45 s chunk ceiling** as the 31M (measured 564 frames for both, 2026-12-14), so the
-  truncation guard is on, with the same chunk-at-sentence-boundaries advice.
-- **Measured 2026-12-14** (M4 Max, mlx-audio 0.6.11, one 5-6 s utterance through the server;
-  transcribed back with parakeet): 8m RTF ~0.13 / 15m ~0.06 / 31M ~0.06, all three
-  intelligible (word similarity 1.00 for 15m and 31M, 0.94 for 8m, which misheard "Phonon").
-  Not judged by ear; a first-call figure, not a benchmark.
+  with that hint otherwise, and `prefetch` shows Hugging Face's own gated-repo error). The
+  weights are CC-BY-NC-4.0. The server logs a warning at start.
+- **`default` voice only (6.8m / 13.3m).** Each of those repos ships one
+  `default-voice.safetensors`; the 31M voice catalog was built for a different speaker space
+  and is not verified against these models, so `PIPECAT_TTS_PHONON_VOICES` is ignored for all
+  three. This is a deliberately conservative rule, not a model limit: a catalog voice is a
+  speaker latent projected by the model's own speaker projection, so advertising one on a
+  model it was not built for would promise audio nobody has checked. Enabling them is a
+  decision to take once a catalog voice has been verified (intelligibility and speaker
+  identity) against that model. The checkpoints have no speaker encoder, so they cannot clone
+  from audio.
+- **`phonon-4.5m` has nine built-in voices instead.** Its voice is a lookup table (not a
+  speaker latent) inside the model. The server advertises the names mlx-audio reads from the
+  loaded model, lower-cased, default first: `tilly` (the model's default), `harper`,
+  `sterling`, `marlowe`, `reuben`, `brooklyn`, `freya`, `russell`, `toby`. There is no
+  `default` voice, and a client that names none gets `tilly`. `generate(voice=...)` receives
+  the model's own name for the voice (for example `Reuben`), never the client string. A
+  voice name the loaded model does not resolve is a startup error. It cannot import custom
+  voices.
+- **An unpinned `--model`** (another repo id or a local snapshot path) loads as given, like
+  the 31M, and advertises the operator-enabled catalog voices, or the model's own voice table
+  when it has one. The 45 s truncation guard is off for it.
+- **Same 45 s chunk ceiling** as the 31M: run-on sentences of 200 and 400 words stop at 564
+  frames for all three (measured 2026-12-15, mlx-audio 0.6.12), so the truncation guard is
+  on, with the same chunk-at-sentence-boundaries advice.
+- **Measured 2026-12-15** (mlx-audio 0.6.12, `just smoke-phonon --model <alias>`, one
+  utterance through the server): TTFB 24-29 ms and RTF 0.053-0.054 for all three, with the
+  31M at TTFB 26 ms / RTF 0.051. A first-call figure, not a benchmark; audio not judged by
+  ear.
 
 Extra voices are chosen **ahead of time by the operator** with the server env var
 `PIPECAT_TTS_PHONON_VOICES` (comma-separated catalog slugs, e.g.

@@ -13,6 +13,7 @@
 #                            [--include-cjk] [--play] [--keep] [--timeout N]
 #
 #   --backend       tone (default; no model, fast) or kokoro (real model).
+#   --model ID      pass --model ID to `serve` (e.g. phonon-6.8m); default per backend.
 #   --multilingual  kokoro only: synthesize one utterance per language.
 #   --include-cjk   also attempt ja/zh (KNOWN to fail unless misaki[ja]/[zh]
 #                   are installed — the `kokoro` extra ships only misaki[en]).
@@ -31,6 +32,7 @@ set -uo pipefail
 
 # --- args -------------------------------------------------------------------
 BACKEND=tone
+MODEL=
 MULTILINGUAL=0
 INCLUDE_CJK=0
 PLAY=0
@@ -39,6 +41,7 @@ TIMEOUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --backend) BACKEND="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
     --multilingual) MULTILINGUAL=1; shift ;;
     --include-cjk) INCLUDE_CJK=1; shift ;;
     --play) PLAY=1; shift ;;
@@ -92,7 +95,9 @@ fi
 
 # --- start server -----------------------------------------------------------
 echo "== starting $BACKEND server on $SOCK =="
-"${UV_RUN[@]}" python -m tts_server serve --backend "$BACKEND" --socket-path "$SOCK" \
+MODEL_ARGS=()
+[[ -n "$MODEL" ]] && MODEL_ARGS=(--model "$MODEL")
+"${UV_RUN[@]}" python -m tts_server serve --backend "$BACKEND" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} --socket-path "$SOCK" \
   >"$LOG" 2>&1 &
 SERVER_PID=$!
 

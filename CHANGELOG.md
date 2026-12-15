@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **mlx-audio 0.6.11 -> 0.6.12 for every backend extra** (lock moves mlx and mlx-metal to
+  0.32.5). The release only reworks the `pocket_tts` module Phonon runs on; the phonon and
+  pocket_tts smokes pass (TTFB 24-29 ms, RTF 0.05-0.06).
+- The small Phonon models now use Gradium's public repos, loaded natively by mlx-audio 0.6.12:
+  `--model phonon-4.5m` (`gradium/phonon-4.5m-en-9voices`, nine voices, default `tilly`),
+  `phonon-6.8m` (`gradium/phonon-6.8m-en`) and `phonon-13.3m` (`gradium/phonon-13.3m-en`),
+  all gated and CC-BY-NC-4.0, pinned, with the same ~45 s chunk ceiling (564 frames) as the 31M.
+  The 4.5M model advertises the voice names its own lookup table holds.
+- `tests/smoke/run_smoke.sh` takes `--model <id>`.
+
+### Removed
+
+- **Breaking:** the `phonon-8m`, `phonon-15m` and `phonon-9v` aliases from 0.10.0 (the gated
+  `gradium/phonon-c39ba90f.50`, `phonon-e73abf82.50` and `phonon-hda192pw.15` preview repos). Use
+  `phonon-6.8m`, `phonon-13.3m` and `phonon-4.5m`. The 9-voice model's default is now `tilly`
+  (it was `reuben`).
+- The `phonon_compat` loader shim, its tests and its CI tripwire step. A quantized Phonon
+  alias is built with a plain temp-dir rename again.
+
 ## [0.10.0] - 2026-12-15
 
 ### Removed
