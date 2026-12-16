@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `phonon-6.8m` (`gradium/phonon-6.8m-en`) and `phonon-13.3m` (`gradium/phonon-13.3m-en`),
   all gated and CC-BY-NC-4.0, pinned, with the same ~45 s chunk ceiling (564 frames) as the 31M.
   The 4.5M model advertises the voice names its own lookup table holds.
+- **Every locked dependency refreshed** (`uv lock --upgrade`): `transformers` 5.27, `huggingface-hub` 2.7,
+  `websockets` 17.4, `torch` 2.15, `pydantic` 2.14, `pillow` 13, `openai` 3 (a pipecat transitive) and
+  the rest of the tree. The examples extra pins `pipecat-ai==1.18.0` (was 1.4.0); the adapter tests pass
+  unchanged. Full suite, all smokes and the RTF benchmarks were re-run on the new set: no backend got
+  slower, and `dia` (RTF ~3.6 -> ~2.6), `fish_tts` and `qwen3_tts` came out faster. Unexplained, one run each.
+- Ruff 0.17 widened its default lint rules; `pyproject.toml` pins the selection to the old default
+  (`E4,E7,E9,F`).
 - `tests/smoke/run_smoke.sh` takes `--model <id>`.
 - Friday Dependabot lock-file PRs (`.github/dependabot.yml`, `lockfile-only`) for the MLX stack, the
   Hugging Face stack, `websockets`, `numpy`, `ruff` and GitHub Actions. A `pinned-deps` workflow
