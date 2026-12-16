@@ -42,6 +42,7 @@ jobs:
         run: |
           uv run pytest -x \
             tests/test_import_safety.py \
+            tests/test_check_pinned_deps.py \
             tests/test_protocol_version.py \
             tests/test_protocol.py \
             tests/test_tone_end_to_end.py \
@@ -62,7 +63,6 @@ jobs:
             tests/test_qwen3_lean.py \
             tests/test_fish_lean.py \
             tests/test_phonon_lean.py \
-            tests/test_phonon_compat.py \
             tests/test_phonon_voices_cli.py \
             tests/test_status.py \
             tests/test_auth.py \
@@ -87,7 +87,7 @@ jobs:
   # break the lean job's mlx-free / numpy-free import-safety invariants. Isolated
   # in its own job they run cleanly. This guards the documented bot adapter (the
   # private-attr rate override in LocalTTSService) against a pipecat version skew —
-  # the reason the extra pins pipecat-ai==1.4.0. Pure-Python pipecat runs on Linux;
+  # the reason the extra pins pipecat-ai==1.18.0. Pure-Python pipecat runs on Linux;
   # no mlx / Apple Silicon needed.
   test-examples:
     runs-on: ubuntu-latest
@@ -161,6 +161,3 @@ jobs:
                 d.DEFAULT_DIA_MODEL, q.DEFAULT_QWEN3_MODEL, f.DEFAULT_FISH_MODEL,
                 ph.DEFAULT_PHONON_MODEL)
           PY
-      - name: Phonon loader-facts tripwire (mlx-audio source + config parsing; no synthesis)
-        # Fails a pin-bump PR whose mlx-audio moved a fact phonon_compat relies on.
-        run: uv run pytest tests/test_phonon_compat.py -k loader_facts

@@ -37,17 +37,17 @@ dependencies = [
 client = ["websockets>=13.0"]
 # Full server install with the Kokoro mlx-audio backend.
 #
-# mlx-audio is pinned to 0.6.11 (R8): the TTS API drifts between releases
+# mlx-audio is pinned to 0.6.12 (R8): the TTS API drifts between releases
 # (0.3.0 -> 0.4.4 added streaming-chunk fields, voxtral_tts and changed
 # pocket_tts kwargs). An unpinned bump can silently break facts verified via
 # scripts/verify_mlx_tts_api.py — re-run that script, the live smokes and
-# scripts/profiling/rtf_benchmark.py before moving the pin. Also check the pocket_tts loader
-# facts block in tts_server/backends/phonon_compat.py: its tripwire test
-# (test_the_pocket_tts_loader_facts_still_hold) must pass on the new version. The 0.4.4 -> 0.6.1 bump was
-# verified that way on 2026-10-21 (0.6.1 also moves mlx to 0.32.4). The 0.6.1 -> 0.6.11 bump
+# scripts/profiling/rtf_benchmark.py before moving the pin. The 0.4.4 -> 0.6.1 bump
+# was verified that way on 2026-10-21 (0.6.1 also moves mlx to 0.32.4). The 0.6.1 -> 0.6.11 bump
 # was verified on 2026-12-14: tests green, and the RTF/TTFB A/B showed only dia slower among
 # the backends re-measured on both versions (voxtral_tts and fish_tts were measured on 0.6.11
-# only); see scripts/profiling/README.md.
+# only); see scripts/profiling/README.md. 0.6.11 -> 0.6.12 (2026-12-15, mlx 0.32.5) changes only
+# the ``pocket_tts`` module Phonon runs on: it adds the small Phonon checkpoints (voice-name
+# lookup, ``decoder_dimension``), so the phonon and pocket_tts smokes were re-run.
 #
 # Importing Kokoro pulls misaki (G2P) -> num2words/spacy/en_core_web_sm AND
 # torch, so this extra is heavy by design; keep it out of lean base.
@@ -56,12 +56,12 @@ client = ["websockets>=13.0"]
 # absent; checked on 0.6.1 and 0.6.11), so it is NOT a transitive hard dep of
 # mlx-audio — Kokoro's G2P needs it declared explicitly. ``misaki[en]`` drags in num2words/spacy/en_core_web_sm
 # AND torch, which is what makes this extra heavy (R3); keep it behind the extra.
-kokoro = ["websockets>=13.0", "mlx-audio==0.6.11", "misaki[en]"]
+kokoro = ["websockets>=13.0", "mlx-audio==0.6.12", "misaki[en]"]
 # Full server install with the Voxtral TTS mlx-audio backend (Phase 5a) — the
 # streaming reference backend (native ``stream``/``streaming_interval``, no
 # ``ref_audio`` cloning channel).
 #
-# mlx-audio is pinned to 0.6.11 (R8), same policy as the kokoro extra. Voxtral's
+# mlx-audio is pinned to 0.6.12 (R8), same policy as the kokoro extra. Voxtral's
 # tekken tokenizer needs ``mistral-common[audio]`` (the Mistral speech tokenizer
 # that builds the synthesis prompt); without it ``model.generate()`` raises at
 # load/encode time. It is NOT a transitive hard dep of mlx-audio, so the extra
@@ -76,13 +76,13 @@ kokoro = ["websockets>=13.0", "mlx-audio==0.6.11", "misaki[en]"]
 # (code), not the weights; the weights download on first ``serve``. Operators
 # are responsible for honouring the model license. Kokoro (Apache-2.0) remains
 # the default commercial-safe backend. See README → "Backends & licenses".
-voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "mistral-common[audio]>=1.11,<2"]
+voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.12", "mistral-common[audio]>=1.11,<2"]
 # Full server install with the Pocket TTS mlx-audio backend (Phase 5b) — a
 # second streaming:true backend; also the no-cloning negative-guard backend
 # (its generate() exposes ref_audio/frames_after_eos which we deliberately leave
 # unwired, decision #2).
 #
-# mlx-audio is pinned to 0.6.11 (R8). Pocket needs no bespoke tokenizer dep: its
+# mlx-audio is pinned to 0.6.12 (R8). Pocket needs no bespoke tokenizer dep: its
 # tokenizer (sentencepiece) plus huggingface-hub/transformers are transitive hard
 # deps of mlx-audio. ``requests`` is listed explicitly: 0.6.1's pocket_tts module
 # imports it (``pocket_tts/utils.py``) without mlx-audio declaring it (and
@@ -94,14 +94,14 @@ voxtral_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "mistral-common[audio]>=
 # via the HF model card). Unlike voxtral_tts (CC-BY-NC), Pocket is
 # commercial-safe. The package ships only runtime; weights download on first
 # ``serve``. See README → "Backends & licenses".
-pocket_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "requests"]
+pocket_tts = ["websockets>=13.0", "mlx-audio==0.6.12", "requests"]
 # Full server install with the dia multi-speaker DIALOGUE mlx-audio backend
 # (Phase 5c / its own plan) — a segment-level (``split_pattern='\n'``, like
 # Kokoro) ``streaming:false`` backend. Speakers are addressed purely in-text via
 # ``[S1]``/``[S2]`` tags inside ``plain`` text (``voice_count: 0``); no voice
 # cloning (``ref_audio``/``ref_text`` left unwired, decision #2).
 #
-# mlx-audio is pinned to 0.6.11 (R8). dia needs NO bespoke tokenizer dep — like
+# mlx-audio is pinned to 0.6.12 (R8). dia needs NO bespoke tokenizer dep — like
 # Pocket, its tokenizer and transitive deps come through mlx-audio — so this
 # extra is just mlx-audio (unlike kokoro's misaki / voxtral_tts's
 # mistral-common).
@@ -110,7 +110,7 @@ pocket_tts = ["websockets>=13.0", "mlx-audio==0.6.11", "requests"]
 # under **Apache-2.0** — permissive, commercial use allowed. The package ships
 # only runtime; weights download on first ``serve``. See README → "Backends &
 # licenses".
-dia = ["websockets>=13.0", "mlx-audio==0.6.11"]
+dia = ["websockets>=13.0", "mlx-audio==0.6.12"]
 # Full server install with the Qwen3-TTS mlx-audio backend (its own plan) — a
 # Voxtral-derived ``streaming:true`` sub-segment streamer (native
 # ``stream``/``streaming_interval``; token-quantized cadence). The default model
@@ -118,7 +118,7 @@ dia = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # reachable via ``--model`` as a ``voice_count: 0`` unconditioned model. No
 # voice cloning (``ref_audio``/``ref_text`` actively guarded out, decision #2).
 #
-# mlx-audio is pinned to 0.6.11 (R8), which already ships the ``qwen3_tts``
+# mlx-audio is pinned to 0.6.12 (R8), which already ships the ``qwen3_tts``
 # model family. Like Pocket and dia, qwen3 needs NO bespoke
 # tokenizer dep: its tokenizers (AutoTokenizer + speech tokenizer via
 # transformers) are transitive hard deps of mlx-audio, so this extra is just
@@ -129,7 +129,7 @@ dia = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # tag ``license: apache-2.0``; the HF repo ships **no LICENSE file** (verified
 # in the Phase-0 gate, Q6). The package ships only runtime; weights download on
 # first ``serve``. See README → "Backends & licenses".
-qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
+qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.12"]
 # Full server install with the Fish Audio S2 Pro mlx-audio backend (its own
 # plan) — a dia-derived ``streaming:false`` segment-level backend (it calls
 # ``generate(stream=False)``; mlx-audio 0.6.11's ``stream=True`` path is not adopted). Default
@@ -138,7 +138,7 @@ qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # voice cloning (``ref_audio``/``ref_text`` actively guarded out, decision
 # #2). Advertises a net-new string extra, ``instruct``.
 #
-# mlx-audio is pinned to 0.6.11 (R8), which already ships the Fish Speech model
+# mlx-audio is pinned to 0.6.12 (R8), which already ships the Fish Speech model
 # family under ``fish_qwen3_omni``. Like Pocket/dia/qwen3, fish
 # needs NO bespoke codec/tokenizer dep: ``fish_s1_dac``/``FishTokenizer`` are
 # transitive hard deps of mlx-audio, so this extra is just mlx-audio (unlike
@@ -153,29 +153,29 @@ qwen3_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
 # Q6) — see README → "Backends & licenses" before using this backend
 # commercially. The package ships only runtime; weights download on first
 # ``serve``.
-fish_tts = ["websockets>=13.0", "mlx-audio==0.6.11"]
+fish_tts = ["websockets>=13.0", "mlx-audio==0.6.12"]
 # Full server install with the Phonon (Gradium ``phonon-31m-en``) backend — a
 # ``streaming:true`` model served through mlx-audio's ``pocket_tts`` module.
 # Loads a PINNED model revision (HF HEAD's ``gradium_phonon_tts`` model_type is
-# unsupported by 0.6.1; 0.6.11 loads it, the pin stays for the measured chunk
+# unsupported by 0.6.1; 0.6.12 loads it, the pin stays for the measured chunk
 # ceiling). ``requests`` is listed as in the pocket_tts extra. ``huggingface_hub`` is
 # imported directly (lazily, in ``start()``) for the revision-pinned snapshot and
 # per-voice downloads; the offline-cache behaviour relied on is a 2.x behaviour.
-phonon = ["websockets>=13.0", "mlx-audio==0.6.11", "requests", "huggingface_hub>=2.0"]
+phonon = ["websockets>=13.0", "mlx-audio==0.6.12", "requests", "huggingface_hub>=2.0"]
 # Reference Pipecat-framework adapter (``examples/pipecat_tts_service.py``).
 # This is for running the *example*, not the server itself — it pulls the
 # Pipecat framework (and ``client`` for ``tts_server.client``). It is NOT a
 # dependency of the server or the lean client; a consumer that already has
 # Pipecat installed does not need this extra.
 #
-# pipecat-ai is pinned to ==1.4.0 (same policy as mlx-audio): the adapter must
+# pipecat-ai is pinned to ==1.18.0 (same policy as mlx-audio): the adapter must
 # override TTSService's READ-ONLY ``sample_rate`` property by writing its private
 # ``_sample_rate`` backing field (no public post-handshake setter exists), so a
-# version skew can silently mis-negotiate the audio rate. 1.4.0 is the version
+# version skew can silently mis-negotiate the audio rate. 1.18.0 is the version
 # verified by tests/test_pipecat_adapter.py and exercised by the test-examples CI
 # job. LocalTTSService._update_sample_rate also guards the write at runtime
 # (raises if the field is gone). Re-run the adapter tests before widening this pin.
-examples = ["websockets>=13.0", "pipecat-ai==1.4.0"]
+examples = ["websockets>=13.0", "pipecat-ai==1.18.0"]
 
 [dependency-groups]
 dev = [
@@ -220,3 +220,8 @@ pythonpath = ["."]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+
+[tool.ruff.lint]
+# Ruff 0.17 widened its default rule set. Keep the rules this repo was written against
+# (the pre-0.17 default) rather than fixing unrelated findings in test and smoke scripts.
+select = ["E4", "E7", "E9", "F"]

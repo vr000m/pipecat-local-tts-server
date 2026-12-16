@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1108,7 +1109,7 @@ def test_resolve_voices_path_preconditions_whole_state_space(
     monkeypatch.setattr(PH, "_download_voice", lambda *_a, **_k: str(path))
     backend = PH.PhononBackend(enabled_voices=["zoey"])
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        got = backend._resolve_voices(None, False)
+        got = backend._resolve_voices(_SpyModel(), False)
     assert got == ({"default": None, "zoey": str(path)} if kept else {"default": None})
     skipped = [
         r for r in caplog.records if "zoey" in r.getMessage() and "skipped" in r.getMessage()
@@ -1131,3 +1132,157 @@ async def test_non_safetensors_voice_path_never_reaches_generate(seams, monkeypa
         await backend.open_stream(voice="zoey", language=None, extras=None)
     assert all(c.get("voice") != str(bogus) for c in backend._loaded_model.calls)
     assert any(".safetensors" in r.getMessage() for r in caplog.records)
+
+
+# --- small checkpoints (phonon-4.5m / phonon-6.8m / phonon-13.3m) ----------------
+
+_SMALL = {
+    "phonon-4.5m": ("gradium/phonon-4.5m-en-9voices", "36894c6cb669fb9ee6cd6c733a019f0263dd7962"),
+    "phonon-6.8m": ("gradium/phonon-6.8m-en", "eaeeb489e98d5e6f22cff7cfd5c6d47ca3589b7f"),
+    "phonon-13.3m": ("gradium/phonon-13.3m-en", "69ad221909af44d07c33103d381fa853b632d3d7"),
+}
+_NINE = ("Harper", "Tilly", "Sterling", "Marlowe", "Reuben", "Brooklyn", "Freya", "Russell", "Toby")
+
+
+class _TableModel(_SpyModel):
+    """A model with a built-in voice lookup table, as mlx-audio 0.6.12 builds one for the
+    4.5M checkpoint: ``flow_lm.voice_name.names`` in config order plus ``_indices``."""
+
+    def __init__(self, names=_NINE, default="Tilly") -> None:
+        super().__init__()
+        idx = {"default": names.index(default)}
+        for i, name in enumerate(names):
+            idx[name.lower()] = i
+        self.flow_lm = SimpleNamespace(voice_name=SimpleNamespace(names=list(names), _indices=idx))
+
+
+@pytest.mark.parametrize("alias", sorted(_SMALL))
+def test_small_aliases_resolve_to_their_pinned_repo(alias):
+    repo, sha = _SMALL[alias]
+    assert PH._resolve_pin(alias) == ((repo, sha), None)
+    assert PH._resolve_pin(f"  {alias.upper()} ") == ((repo, sha), None)
+    assert repo in PH._SMALL_REPOS
+    assert PH._CHUNK_FRAMES_CEILINGS[(repo, sha)] == PH._CHUNK_FRAMES_CEILING
+
+
+@pytest.mark.parametrize("old", ["phonon-8m", "phonon-15m", "phonon-9v", "phonon-4.5m-q8"])
+def test_retired_and_unlisted_aliases_are_not_aliases(old):
+    assert PH._alias_for(old) is None
+    assert PH._resolve_pin(old) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["phonon-6.8m", "phonon-13.3m"])
+async def test_small_default_only_model_ignores_enabled_voices(seams, monkeypatch, caplog, alias):
+    repo, sha = _SMALL[alias]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        backend = await _started(monkeypatch, voices="zoey,juniper", model=alias)
+    ((args, kwargs),) = seams.snapshot_calls
+    assert _sha_in(args, kwargs) == [sha] and repo in [*args, *kwargs.values()]
+    assert backend.voices() == ["default"]
+    assert seams.voice_calls == []  # no catalog voice is fetched for a small model
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("CC-BY-NC-4.0" in m and repo in m for m in messages)
+    assert any("ignored for" in m for m in messages)
+    _reset_calls(backend)
+    call = await _gen_kwargs(backend, voice=None, extras=None)
+    assert "voice" not in call
+
+
+@pytest.mark.asyncio
+async def test_default_model_is_not_flagged_noncommercial(seams, monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        await _started(monkeypatch)
+    assert not any("CC-BY-NC" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_voice_table_model_advertises_its_own_voices_default_first(seams, monkeypatch):
+    seams.model = _TableModel()
+    backend = await _started(monkeypatch, voices="zoey", model="phonon-4.5m")
+    assert backend.voices() == [
+        "tilly",
+        "harper",
+        "sterling",
+        "marlowe",
+        "reuben",
+        "brooklyn",
+        "freya",
+        "russell",
+        "toby",
+    ]
+    assert backend.capabilities()["voice_count"] == 9
+    assert seams.voice_calls == []
+
+
+@pytest.mark.asyncio
+async def test_voice_table_model_maps_slug_to_the_models_own_name(seams, monkeypatch):
+    seams.model = _TableModel()
+    backend = await _started(monkeypatch, model="phonon-4.5m")
+    for slug, expected in (("reuben", "Reuben"), ("tilly", "Tilly")):
+        _reset_calls(backend)
+        call = await _gen_kwargs(backend, voice=slug, extras=None)
+        assert call["voice"] == expected
+    _reset_calls(backend)
+    assert "voice" not in await _gen_kwargs(backend, voice=None, extras=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["default", "Reuben", "zoey", "../x", "hf://gradium/x", ""])
+async def test_voice_table_model_rejects_everything_not_advertised(seams, monkeypatch, bad):
+    seams.model = _TableModel()
+    backend = await _started(monkeypatch, model="phonon-4.5m")
+    with pytest.raises(ValueError, match="unknown voice"):
+        await backend.open_stream(voice=bad, language=None, extras=None)
+
+
+@pytest.mark.asyncio
+async def test_unpinned_model_with_a_voice_table_advertises_the_table_too(
+    seams, monkeypatch, tmp_path
+):
+    seams.model = _TableModel(names=("Ada", "Bo"), default="Bo")
+    backend = await _started(monkeypatch, model=str(tmp_path / "local"))
+    assert backend.voices() == ["bo", "ada"]
+
+
+def test_builtin_voices_is_none_without_a_table():
+    assert PH._builtin_voices(_SpyModel()) is None
+    assert PH._builtin_voices(SimpleNamespace(flow_lm=SimpleNamespace(voice_name=None))) is None
+
+
+def test_builtin_voices_refuses_duplicate_and_unresolvable_names():
+    with pytest.raises(RuntimeError, match="duplicate"):
+        PH._builtin_voices(_TableModel(names=("Ada", "ada"), default="Ada"))
+    broken = _TableModel(names=("Ada", "Bo"), default="Ada")
+    del broken.flow_lm.voice_name._indices["bo"]
+    with pytest.raises(RuntimeError, match="not resolvable"):
+        PH._builtin_voices(broken)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", sorted(_SMALL))
+async def test_small_model_gets_the_chunk_tripwire(seams, monkeypatch, alias):
+    seams.model = _ChunkSpyModel()
+    backend = await _started(monkeypatch, model=alias)
+    fn = backend._loaded_model._generate_audio_stream_short_text
+    assert getattr(fn, "_phonon_tripwire", False)
+
+
+@pytest.mark.parametrize("alias", sorted(_SMALL))
+def test_prefetch_small_model_fetches_only_its_snapshot(monkeypatch, alias):
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey")
+    repo, sha = _SMALL[alias]
+    (spec,) = PH.prefetch_specs(alias)
+    assert (spec.repo_id, spec.revision) == (repo, sha)
+    assert PH.prefetch_finalize(alias, emit=None) is None
+    assert PH.prefetch_check_extra(alias) == {}
+
+
+def test_prefetch_default_model_still_fetches_enabled_voices(monkeypatch):
+    monkeypatch.setenv(PH.VOICES_ENV, "zoey")
+    assert [s.kind for s in PH.prefetch_specs(None)][-1] == "voice"
+
+
+def test_every_pin_is_a_full_sha_and_phonon_compat_is_gone():
+    assert all(_SHA_RE.match(sha) for sha in PH._REVISION_PINS.values())
+    assert not (_REPO_ROOT / "tts_server" / "backends" / "phonon_compat.py").exists()

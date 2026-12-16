@@ -109,7 +109,7 @@ variables. `TTS_WS_*` mirrors the sibling STT client's naming convention.
 | `TTS_WS_DEFAULT_SOCKET` | client | Explicit fallback socket for `status` when nothing else is set. |
 | `PIPECAT_TTS_AUTH_TOKEN` | server | Bearer token the server requires (optional auth). Unset or empty = no auth; a set-but-blank value or one that is not visible ASCII exits 1 at startup. |
 | `PIPECAT_TTS_KOKORO_EXTRA_LANGS` | server | Comma-separated ISO codes (e.g. `ja,zh`) to advertise after installing their extra G2P package. See [Kokoro language support](backends.md#kokoro-language-support-advertised--synthesizable). |
-| `PIPECAT_TTS_PHONON_VOICES` | server | Comma-separated Phonon catalog slugs (e.g. `zoey,juniper`) to advertise + download; `default` is always advertised, except by `phonon-9v`. Unknown/unfetchable slugs are warned and skipped. Ignored for `phonon-8m` / `phonon-15m` (`default` only) and `phonon-9v` (nine named voices; an explicit `default` is rejected and omitting the voice selects `reuben`). Baked into the plist for the `phonon` backend only. |
+| `PIPECAT_TTS_PHONON_VOICES` | server | Comma-separated Phonon catalog slugs (e.g. `zoey,juniper`) to advertise + download; `default` is always advertised, except by `phonon-4.5m`. Unknown/unfetchable slugs are warned and skipped. Ignored for `phonon-6.8m` / `phonon-13.3m` (`default` only) and `phonon-4.5m` (nine named voices; an explicit `default` is rejected and omitting the voice selects `tilly`). Baked into the plist for the `phonon` backend only. |
 | `TTS_WS_PING_INTERVAL` | server | Keepalive ping period in seconds (default `20`). A disable token (`none`/`off`/`disable`/`disabled` or any zero) disables pings. |
 | `TTS_WS_PING_TIMEOUT` | server | Seconds to wait for a pong before closing (default `120`). A disable token (`none`/`off`/`disable`/`disabled` or any zero) disables the timeout (keeps pings, never closes on a slow pong — reintroduces the idle-leak below). |
 | `HF_HOME` / `HF_HUB_CACHE` | server | Standard Hugging Face cache location, honoured by both `serve` and `prefetch` (default `~/.cache/huggingface/hub`). |
@@ -183,14 +183,10 @@ uv run python -m tts_server prefetch --backend phonon --model phonon-q8 --json
 It fetches exactly what `serve` would: the model repo with mlx-audio's file
 patterns, plus dia's DAC codec repo, pocket_tts's predefined voice embeddings,
 and phonon's pinned revision and `PIPECAT_TTS_PHONON_VOICES` files. For the
-`phonon-q8`/`phonon-q4` aliases it also runs the one-time quantization; for `phonon-8m`,
-`phonon-15m` and `phonon-9v` it prebuilds the compat view `serve` loads (silent; `phonon-9v`
-imports mlx to split its weights; a failure is a `warning` event, and `serve` builds it
-instead; a cache path containing `@` or a glob character `[ ] * ?` is such a failure, and
-`serve` refuses to start there). An unpinned local `--model` snapshot gets nothing: each
-`serve` builds its own private view. Those three are gated Hugging Face repos: run `hf auth login` (or set
-`HF_TOKEN`) for an account that accepted their terms first, or prefetch fails with Hugging
-Face's gated-repo error. Weights go
+`phonon-q8`/`phonon-q4` aliases it also runs the one-time quantization. The small
+`phonon-4.5m`, `phonon-6.8m` and `phonon-13.3m` models are gated Hugging Face repos: run
+`hf auth login` (or set `HF_TOKEN`) for an account that accepted their terms first, or
+prefetch fails with Hugging Face's gated-repo error. Weights go
 to the standard Hugging Face cache (`HF_HOME` / `HF_HUB_CACHE`), shared with
 `serve`. `--check` exits 0 whenever the probe ran; the answer is the `cached`
 field. It needs `huggingface_hub`, which every model extra installs.
@@ -203,7 +199,7 @@ field. It needs `huggingface_hub`, which every model extra installs.
 | `progress` | `repo`, `downloaded_bytes`, `total_bytes`, `files_done`, `files_total`. `total_bytes` counts only files still downloading and grows as they are found. |
 | `done` | `repo`, `path`, `size_bytes` |
 | `convert` | `repo`, `bits`, `state` (`start` / `done`), `path` (phonon aliases only) |
-| `warning` | `repo`, `message` (an optional voice snapshot failed, serve skips it too; or the compat-view prebuild for `phonon-8m` / `phonon-15m` / `phonon-9v` failed or was skipped, e.g. mlx-audio is not installed in the prefetching environment, and serve builds it; or serve would refuse the phonon snapshot, and `complete` then says `cached: false`) |
+| `warning` | `repo`, `message` (an optional voice snapshot failed, serve skips it too) |
 | `complete` | `backend`, `model`, `cached` (`false` when serve would refuse a downloaded phonon snapshot), `size_bytes` |
 | `check` | `repo`, `revision`, `kind`, `required`, `cached`, `path`, `size_bytes` (with `--check`) |
 | `summary` | `backend`, `model`, `cached`, `size_bytes`, plus `quantized` for phonon aliases (with `--check`) |

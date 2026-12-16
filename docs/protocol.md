@@ -12,7 +12,7 @@ see [Client integration](clients.md). It mirrors the sibling
 
 Backend measurements marked **VERIFIED** are dated observations: mlx-audio
 0.4.4 on 2026-06-24, with generation signatures re-checked on 0.6.1 on
-2026-10-21 and 0.6.11 on 2026-12-14. Current backend details live in [Backends](backends.md); historical
+2026-10-21, 0.6.11 on 2026-12-14 and 0.6.12 on 2026-12-15. Current backend details live in [Backends](backends.md); historical
 rationale lives in the [original design plan](dev_plans/20260624-feature-tts-server-v1.md).
 Error codes below are the literal wire strings defined in `protocol.py`.
 

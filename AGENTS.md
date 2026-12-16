@@ -22,14 +22,14 @@ and fails on the missing `websockets`).
 
 ```sh
 uv sync --extra client      # lean base (websockets) — client/bot consumer
-uv sync --extra kokoro      # Kokoro backend (Apple Silicon; mlx-audio==0.6.11 + misaki[en])
-uv sync --extra voxtral_tts # Voxtral TTS — streaming:true (mlx-audio==0.6.11 + mistral-common[audio]); CC-BY-NC weights
-uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.11); CC-BY-4.0 weights
-uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.11); Apache-2.0 weights
-uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.11); apache-2.0 card tag
-uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.11); Fish Audio Research License (non-commercial)
-uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.11); Apache-2.0 31M weights (default; `phonon-8m`/`15m`/`9v` are gated)
-uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.4.0)
+uv sync --extra kokoro      # Kokoro backend (Apple Silicon; mlx-audio==0.6.12 + misaki[en])
+uv sync --extra voxtral_tts # Voxtral TTS — streaming:true (mlx-audio==0.6.12 + mistral-common[audio]); CC-BY-NC weights
+uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.12); CC-BY-4.0 weights
+uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.12); Apache-2.0 weights
+uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.12); apache-2.0 card tag
+uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.12); Fish Audio Research License (non-commercial)
+uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.12); Apache-2.0 31M weights (default; `phonon-4.5m`/`6.8m`/`13.3m` are gated)
+uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.18.0)
 ```
 
 ## CLI (`python -m tts_server <subcommand>`)
@@ -42,10 +42,10 @@ host+port and has no URI flag. `status` resolves client environment variables;
 
 | Subcommand | Flags | Notes |
 |---|---|---|
-| `serve` (default) | `--backend {tone,kokoro,voxtral_tts,pocket_tts,dia,qwen3_tts,fish_tts,phonon}` (default `tone`), `--model <id>`, `--socket-path`, `--host`, `--port`, `--auth-token-file <path>`, `--log-level <LEVEL>` (default `INFO`), `--supervised` | Runs the server. `--supervised` (for the macOS app): stdout carries only JSON lines (`ready` once listening, or `error{code}`, e.g. `EADDRINUSE` before the model load), and stdin EOF stops the server like SIGTERM. `--model` defaults per backend (Kokoro repo for `kokoro`; none for `tone`). `phonon` also accepts the aliases `phonon` (fp), `phonon-q8`, `phonon-q4` (converted once into `$XDG_CACHE_HOME/pipecat-tts-server/phonon/`), and `phonon-8m` / `phonon-15m` (small gated CC-BY-NC checkpoints, `default` voice only) / `phonon-9v` (gated, 9 named voices); accept the terms on the HF model page and `hf auth login` first. No `--uri` (the listener is built from socket-path/host+port). |
+| `serve` (default) | `--backend {tone,kokoro,voxtral_tts,pocket_tts,dia,qwen3_tts,fish_tts,phonon}` (default `tone`), `--model <id>`, `--socket-path`, `--host`, `--port`, `--auth-token-file <path>`, `--log-level <LEVEL>` (default `INFO`), `--supervised` | Runs the server. `--supervised` (for the macOS app): stdout carries only JSON lines (`ready` once listening, or `error{code}`, e.g. `EADDRINUSE` before the model load), and stdin EOF stops the server like SIGTERM. `--model` defaults per backend (Kokoro repo for `kokoro`; none for `tone`). `phonon` also accepts the aliases `phonon` (fp), `phonon-q8`, `phonon-q4` (converted once into `$XDG_CACHE_HOME/pipecat-tts-server/phonon/`), and `phonon-6.8m` / `phonon-13.3m` (small gated CC-BY-NC checkpoints, `default` voice only) / `phonon-4.5m` (gated CC-BY-NC, 9 named voices); accept the terms on the HF model page and `hf auth login` first. No `--uri` (the listener is built from socket-path/host+port). |
 | `status` | `--socket-path`, `--host`, `--port`, `--uri <ws://…>`, `--auth-token-file`, `--timeout <s>` (default `3.0`), `--json` | Preflight health probe: handshake + `server.status`, prints backend/model/rate/caps/queue-depth/voices/uptime/pid. Exits non-zero if unreachable. `--json` emits raw `hello`+`status`. |
 | `voices` | `--backend <name>` (default `phonon`; any other exits non-zero), `--language <code>`, `--json`, `--refresh` | Lists the bundled Phonon voice catalog (slug, language, enabled via `PIPECAT_TTS_PHONON_VOICES`, cached in the HF cache; `cached` is `?`/JSON `null` when `huggingface_hub` is not installed). `--refresh` diffs the live `voices.jsonl` (added/removed/changed, plus duplicate and invalid/reserved slugs) and changes nothing. Never talks to a server. |
-| `prefetch` | `--backend <name>` (required), `--model <id>`, `--check`, `--json`, `--log-level` (default `WARNING`) | Downloads what `serve` would fetch (model repo, dia codec, pocket voice embeddings, phonon pin + enabled voices; runs the phonon-q8/q4 conversion, prebuilds the phonon-8m/15m/9v compat view) into the standard HF cache. `--check` is offline and reports `cached`. `--json` emits JSON-lines events (`start`/`progress`/`done`/`complete`, `convert` (phonon aliases), `warning` (an optional snapshot failed, or a compat view was not prebuilt), `check`/`summary`, `error`; fields in [Server operations](docs/operations.md#prefetching-models)). Per-backend specs live in each backend module's `prefetch_specs(model)`. |
+| `prefetch` | `--backend <name>` (required), `--model <id>`, `--check`, `--json`, `--log-level` (default `WARNING`) | Downloads what `serve` would fetch (model repo, dia codec, pocket voice embeddings, phonon pin + enabled voices; runs the phonon-q8/q4 conversion) into the standard HF cache. `--check` is offline and reports `cached`. `--json` emits JSON-lines events (`start`/`progress`/`done`/`complete`, `convert` (phonon aliases), `warning` (an optional snapshot failed), `check`/`summary`, `error`; fields in [Server operations](docs/operations.md#prefetching-models)). Per-backend specs live in each backend module's `prefetch_specs(model)`. |
 
 A plaintext `--auth-token` flag is **intentionally unsupported** (`ps` exposure) —
 use `--auth-token-file`. `serve` reads that file strictly (`tts_server.env.read_token_file`): an
@@ -65,7 +65,7 @@ before it writes anything.
 | `TTS_WS_DEFAULT_SOCKET` | client | Explicit fallback socket for `status` when nothing else is set. |
 | `PIPECAT_TTS_AUTH_TOKEN` | server | Bearer the server requires (optional auth). Unset or empty = no auth; a set-but-blank value or one that is not visible ASCII exits 1 at startup (same rules as the token file). |
 | `PIPECAT_TTS_KOKORO_EXTRA_LANGS` | server | Comma-separated ISO codes (e.g. `ja,zh`) to re-advertise after installing their extra G2P package. |
-| `PIPECAT_TTS_PHONON_VOICES` | server | Comma-separated Phonon catalog slugs (e.g. `zoey,juniper`) to advertise + download; `default` is always advertised, except by `phonon-9v`. Unknown/unfetchable slugs are warned and skipped. Ignored for `phonon-8m` / `phonon-15m` (`default` only) and `phonon-9v` (nine named voices; an explicit `default` is rejected and omitting the voice selects `reuben`). Baked into the plist for the `phonon` backend only. |
+| `PIPECAT_TTS_PHONON_VOICES` | server | Comma-separated Phonon catalog slugs (e.g. `zoey,juniper`) to advertise + download; `default` is always advertised, except by `phonon-4.5m`. Unknown/unfetchable slugs are warned and skipped. Ignored for `phonon-6.8m` / `phonon-13.3m` (`default` only) and `phonon-4.5m` (nine named voices; an explicit `default` is rejected and omitting the voice selects `tilly`). Baked into the plist for the `phonon` backend only. |
 | `HF_HOME` / `HF_HUB_CACHE` | server | Standard Hugging Face cache location, honoured by both `serve` and `prefetch` (default `~/.cache/huggingface/hub`). |
 | `TTS_WS_PING_INTERVAL` / `TTS_WS_PING_TIMEOUT` | server | Keepalive ping period / pong timeout (seconds). Defaults `20` / `120`: ping kept, pong timeout **large but finite** so GIL-holding Metal compute can't trip a `1011` mid-generation *and* a dead idle peer is still reaped (~140s). a disable token (`none`/`off`/`disable`/`disabled` or any zero) disables a knob (disabling the timeout reintroduces the idle-peer leak). Mirror knobs on `TTSClient(ping_interval=, ping_timeout=)`. |
 
@@ -94,8 +94,7 @@ CI splits into a **lean** job (client-only, asserts no mlx/numpy import; runs an
 explicit allow-list of lean test files — extend it when adding a lean test), an
 **examples** job (pinned pipecat-ai), and a **macOS smoke** job (`--all-extras`;
 verifies every backend extra resolves and its module imports — kokoro / voxtral_tts
-/ pocket_tts / dia / qwen3_tts / fish_tts / phonon — and runs the mlx-gated Phonon
-loader-facts tripwire; does not run synthesis).
+/ pocket_tts / dia / qwen3_tts / fish_tts / phonon; does not run synthesis).
 App CI runs in the [toolbar repository](https://github.com/pipecat-ai/pipecat-service-toolbar). See
 `.github/workflows/test.yml`.
 
@@ -103,6 +102,32 @@ A separate **release** workflow (`.github/workflows/release.yml`) runs only when
 GitHub Release is *published*: it builds the sdist + wheel, fails if the release
 tag does not match the `pyproject` version, then publishes to PyPI via Trusted
 Publishing (OIDC — no token). A plain merge or tag push does not trigger it.
+
+## Dependency updates
+
+Dependabot (`.github/dependabot.yml`) runs on Friday mornings, so a bump can be tried over the
+weekend. It opens one `uv.lock` refresh PR per group: the MLX stack (`mlx`, `mlx-metal`,
+`mlx-audio`, `mlx-lm`) and the Hugging Face stack (`huggingface-hub`, `transformers`,
+`tokenizers`, `sentencepiece`), plus `websockets`, `numpy` and `ruff`, and a PR per outdated
+GitHub Action. It uses `lockfile-only`, so it stays inside the ranges in `pyproject.toml` and
+never edits them.
+
+Dependabot cannot move an exact pin. The runtime pins are exact on purpose (the TTS API drifts
+between mlx-audio releases), so `.github/workflows/pinned-deps.yml` runs
+`scripts/check_pinned_deps.py` on Friday and keeps one `pinned-deps` issue listing the `==` pins
+PyPI has moved past (`mlx-audio`, `pipecat-ai`); it closes the issue when they match. Raise those
+by hand. A bump PR is a prompt to verify, not a merge button: CI runs the unit suite and the
+import checks, never synthesis. Before merging an MLX-stack lock PR, or after raising the
+`mlx-audio` pin:
+
+1. Diff the new mlx-audio against the pinned one for the modules the backends use
+   (`pip download mlx-audio==<new> --no-deps`, then `diff -r` of `mlx_audio/tts/models/<name>`);
+   Phonon runs on `pocket_tts`.
+2. `uv run pytest` and `uv run python scripts/verify_mlx_tts_api.py`.
+3. `just smoke-<backend>` for every backend whose module changed (all of them when unsure;
+   `just smoke-phonon --model phonon-4.5m` also covers a small model).
+4. Move the "pinned to" / "verified on" comments in `pyproject.toml` and the version strings in
+   the docs: Dependabot edits `uv.lock` only, not prose.
 
 ## justfile recipes (macOS operator surface)
 
@@ -168,7 +193,7 @@ are validated against the advertised lists (fail-closed); `speed` is clamped to
 ## Layout
 
 - `tts_server/` — protocol, backend abstraction, server, async client, CLI.
-- `tts_server/backends/` — lazy-imported per-model backends (Kokoro first); `phonon_compat.py` is the loader shim for the small Phonon checkpoints (`phonon-8m`/`15m`/`9v`). A pinned alias's view lives under `$XDG_CACHE_HOME/pipecat-tts-server/phonon/` as `compat-<sha12>-mlxaudio<ver>-f<format>` (built once under one shared `.compat.lock`, then reused as is; never deleted or moved by code); an unpinned local `--model` dir gets a private per-process `.compat-local.tmp-<pid>-<ns>` view removed on shutdown. A cache path containing `@` or a glob character `[ ] * ?` is refused at start; `phonon.py` imports from `phonon_compat` only the names in that module's `__all__`.
+- `tts_server/backends/` — lazy-imported per-model backends (Kokoro first). A Phonon model dir or quantized-cache path containing `@` or a glob character `[ ] * ?` is refused at start (mlx-audio's loader cannot read it).
 - `examples/` — stdlib oracle (`reference_client.py`) + Pipecat adapter (`pipecat_tts_service.py`).
 - `tests/`, `tests/smoke/` — unit + live smoke tests.
 - `scripts/render_tts_plist.py` — plist renderer for launchd agents (pure `plistlib`, injection-safe, fail-closed auth).

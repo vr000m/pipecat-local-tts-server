@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **mlx-audio 0.6.11 -> 0.6.12 for every backend extra** (lock moves mlx and mlx-metal to
+  0.32.5). The release only reworks the `pocket_tts` module Phonon runs on; the phonon and
+  pocket_tts smokes pass (TTFB 24-29 ms, RTF 0.05-0.06).
+- The small Phonon models now use Gradium's public repos, loaded natively by mlx-audio 0.6.12:
+  `--model phonon-4.5m` (`gradium/phonon-4.5m-en-9voices`, nine voices, default `tilly`),
+  `phonon-6.8m` (`gradium/phonon-6.8m-en`) and `phonon-13.3m` (`gradium/phonon-13.3m-en`),
+  all gated and CC-BY-NC-4.0, pinned, with the same ~45 s chunk ceiling (564 frames) as the 31M.
+  The 4.5M model advertises the voice names its own lookup table holds.
+- **Every locked dependency refreshed** (`uv lock --upgrade`): `transformers` 5.27, `huggingface-hub` 2.7,
+  `websockets` 17.4, `torch` 2.15, `pydantic` 2.14, `pillow` 13, `openai` 3 (a pipecat transitive) and
+  the rest of the tree. The examples extra pins `pipecat-ai==1.18.0` (was 1.4.0); the adapter tests pass
+  unchanged. Full suite, all smokes and the RTF benchmarks were re-run on the new set: no backend got
+  slower, and `dia` (RTF ~3.6 -> ~2.6), `fish_tts` and `qwen3_tts` came out faster. Unexplained, one run each.
+- Ruff 0.17 widened its default lint rules; `pyproject.toml` pins the selection to the old default
+  (`E4,E7,E9,F`).
+- **Renamed:** the 0.10.0 aliases `phonon-8m`, `phonon-15m` and `phonon-9v` are now `phonon-6.8m`,
+  `phonon-13.3m` and `phonon-4.5m`; the old names no longer resolve. The weights come from the
+  public repos instead of the gated preview repos (`gradium/phonon-c39ba90f.50`,
+  `phonon-e73abf82.50`, `phonon-hda192pw.15`). The 9-voice model's default voice is now `tilly`
+  (it was `reuben`).
+- `tests/smoke/run_smoke.sh` takes `--model <id>`.
+- Friday Dependabot lock-file PRs (`.github/dependabot.yml`, `lockfile-only`) for the MLX stack, the
+  Hugging Face stack, `websockets`, `numpy`, `ruff` and GitHub Actions. A `pinned-deps` workflow
+  (`scripts/check_pinned_deps.py`) keeps one issue open listing the exact `==` pins (`mlx-audio`,
+  `pipecat-ai`) that PyPI has moved past; the bump checklist is in AGENTS.md.
+
+### Removed
+
+- The `phonon_compat` loader shim, its tests and its CI tripwire step. A quantized Phonon
+  alias is built with a plain temp-dir rename again.
+
 ## [0.10.0] - 2026-12-15
 
 ### Removed

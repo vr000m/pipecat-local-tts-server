@@ -1,0 +1,60 @@
+# Weekly (Friday, so a bump can be tried over the weekend) lock-file bumps for
+# the dependencies the backends actually load, and for the GitHub Actions the
+# workflows use. Exact pins are watched by .github/workflows/pinned-deps.yml.
+#
+# `lockfile-only` rewrites uv.lock inside the ranges pyproject.toml already
+# declares. It never edits pyproject.toml, so the deliberate exact pins stay put:
+# mlx-audio==<ver> (the TTS API drifts between its releases) and pipecat-ai==<ver>
+# (the examples adapter). Raise those by hand when pinned-deps reports them behind.
+# See "Dependency updates" in AGENTS.md.
+#
+# Why Dependabot and not a scheduled `uv lock` workflow: its PRs trigger test.yml
+# without a PAT, and the job runs on GitHub's runners, so nothing depends on a
+# self-hosted machine resolving the macOS-only MLX wheels.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+      day: friday
+      time: "06:00"
+      timezone: UTC
+    versioning-strategy: lockfile-only
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    commit-message:
+      prefix: "chore(deps)"
+    allow:
+      - dependency-name: mlx
+      - dependency-name: mlx-metal
+      - dependency-name: mlx-audio
+      - dependency-name: mlx-lm
+      - dependency-name: huggingface-hub
+      - dependency-name: transformers
+      - dependency-name: tokenizers
+      - dependency-name: sentencepiece
+      - dependency-name: websockets
+      - dependency-name: numpy
+      - dependency-name: ruff
+    groups:
+      # One PR for the MLX stack: mlx-audio pins the mlx range it was built against.
+      mlx-stack:
+        patterns: [mlx, mlx-metal, mlx-audio, mlx-lm]
+      # The Hugging Face download and tokenizer stack mlx-audio loads models through.
+      hf-stack:
+        patterns: [huggingface-hub, transformers, tokenizers, sentencepiece]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: friday
+      time: "06:00"
+      timezone: UTC
+    labels: [dependencies]
+    commit-message:
+      prefix: "chore(ci)"
+    groups:
+      actions:
+        patterns: ["*"]

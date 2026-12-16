@@ -23,7 +23,7 @@ loader then routes that checkpoint to `pocket_tts`, e.g. by path/name, is unveri
 `tts_server/backends/phonon.py` pins the model to revision
 `52433c46975bfa13144c56204c9f4ee1c5b148aa` (config without `model_type`) via
 `snapshot_download(revision=...)` and loads the local path. The repo-wide pin is now
-`mlx-audio==0.6.11` (it was 0.6.1 at the time of this report). The revision pin moves only in a deliberate bump together with an mlx-audio that
+`mlx-audio==0.6.12` (it was 0.6.1 at the time of this report; 0.6.11 and later load the 31M, and 0.6.12 also loads the small 4.5M / 6.8M / 13.3M checkpoints natively). The revision pin moves only in a deliberate bump together with an mlx-audio that
 registers `gradium_phonon_tts` (or an alias to `pocket_tts`).
 
 ## Suggested upstream change
