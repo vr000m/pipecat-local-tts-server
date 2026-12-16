@@ -19,7 +19,7 @@ updates:
       interval: weekly
       day: friday
       time: "06:00"
-      timezone: America/Los_Angeles
+      timezone: UTC
     versioning-strategy: lockfile-only
     open-pull-requests-limit: 5
     labels: [dependencies]
@@ -51,7 +51,7 @@ updates:
       interval: weekly
       day: friday
       time: "06:00"
-      timezone: America/Los_Angeles
+      timezone: UTC
     labels: [dependencies]
     commit-message:
       prefix: "chore(ci)"
