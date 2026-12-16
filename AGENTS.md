@@ -103,6 +103,9 @@ GitHub Release is *published*: it builds the sdist + wheel, fails if the release
 tag does not match the `pyproject` version, then publishes to PyPI via Trusted
 Publishing (OIDC — no token). A plain merge or tag push does not trigger it.
 
+Release notes: `CHANGELOG.md` is hard-wrapped, but GitHub shows each line break in a
+release body, so join every wrapped bullet onto one line when composing the notes.
+
 ## Dependency updates
 
 Dependabot (`.github/dependabot.yml`) runs on Friday mornings, so a bump can be tried over the
