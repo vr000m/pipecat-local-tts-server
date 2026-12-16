@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slower, and `dia` (RTF ~3.6 -> ~2.6), `fish_tts` and `qwen3_tts` came out faster. Unexplained, one run each.
 - Ruff 0.17 widened its default lint rules; `pyproject.toml` pins the selection to the old default
   (`E4,E7,E9,F`).
+- **Renamed:** the 0.10.0 aliases `phonon-8m`, `phonon-15m` and `phonon-9v` are now `phonon-6.8m`,
+  `phonon-13.3m` and `phonon-4.5m`; the old names no longer resolve. The weights come from the
+  public repos instead of the gated preview repos (`gradium/phonon-c39ba90f.50`,
+  `phonon-e73abf82.50`, `phonon-hda192pw.15`). The 9-voice model's default voice is now `tilly`
+  (it was `reuben`).
 - `tests/smoke/run_smoke.sh` takes `--model <id>`.
 - Friday Dependabot lock-file PRs (`.github/dependabot.yml`, `lockfile-only`) for the MLX stack, the
   Hugging Face stack, `websockets`, `numpy`, `ruff` and GitHub Actions. A `pinned-deps` workflow
@@ -32,10 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **Breaking:** the `phonon-8m`, `phonon-15m` and `phonon-9v` aliases from 0.10.0 (the gated
-  `gradium/phonon-c39ba90f.50`, `phonon-e73abf82.50` and `phonon-hda192pw.15` preview repos). Use
-  `phonon-6.8m`, `phonon-13.3m` and `phonon-4.5m`. The 9-voice model's default is now `tilly`
-  (it was `reuben`).
 - The `phonon_compat` loader shim, its tests and its CI tripwire step. A quantized Phonon
   alias is built with a plain temp-dir rename again.
 
