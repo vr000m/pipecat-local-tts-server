@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-15
+
 ### Changed
 
 - **mlx-audio 0.6.11 -> 0.6.12 for every backend extra** (lock moves mlx and mlx-metal to
