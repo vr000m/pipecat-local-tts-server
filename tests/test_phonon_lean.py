@@ -912,27 +912,39 @@ def test_tripwire_counts_per_chunk_not_across_chunks():
         assert len(list(w())) == 6
 
 
-def test_tripwire_early_close_never_raises():
-    gen = PH._cap_chunk_frames(_chunk_fn(100), 10, PH._make_truncation_error)()
-    assert next(gen) == 0
-    gen.close()  # barge-in: no exception, though the chunk would have hit the cap
+def test_tripwire_early_close_also_closes_the_decoder():
+    closed = False
+
+    def decode():
+        nonlocal closed
+        try:
+            yield from range(100)
+        finally:
+            closed = True
+
+    decoder = decode()  # Keep a reference so its lifetime cannot hide a missed close.
+    gen = PH._cap_chunk_frames(lambda: decoder, 10, PH._make_truncation_error)()
+    try:
+        assert next(gen) == 0
+        gen.close()  # Barge-in does not raise the truncation error.
+        assert closed
+    finally:
+        decoder.close()
 
 
-def test_install_wraps_once_and_reports_missing_method():
-    class M:
-        calls = 0
+@pytest.mark.parametrize("method", ["_generate_audio_stream_short_text", "_decode_sentence"])
+def test_install_wraps_once_and_reports_missing_method(method):
+    class Model:
+        pass
 
-        def _generate_audio_stream_short_text(self, **_k):
-            M.calls += 1
-            yield from range(PH._CHUNK_FRAMES_CEILING)
-
-    m = M()
-    assert PH._install_chunk_tripwire(m, PH._CHUNK_FRAMES_CEILING) is True
-    wrapped = m._generate_audio_stream_short_text
-    assert PH._install_chunk_tripwire(m, PH._CHUNK_FRAMES_CEILING) is True
-    assert m._generate_audio_stream_short_text is wrapped  # idempotent, not double-wrapped
+    model = Model()
+    setattr(model, method, _chunk_fn(PH._CHUNK_FRAMES_CEILING))
+    assert PH._install_chunk_tripwire(model, PH._CHUNK_FRAMES_CEILING) is True
+    wrapped = getattr(model, method)
+    assert PH._install_chunk_tripwire(model, PH._CHUNK_FRAMES_CEILING) is True
+    assert getattr(model, method) is wrapped
     with pytest.raises(PH.PhononTruncationError):
-        list(m._generate_audio_stream_short_text(text_to_generate="x"))
+        list(wrapped())
     assert PH._install_chunk_tripwire(object(), PH._CHUNK_FRAMES_CEILING) is False
 
 
@@ -945,7 +957,7 @@ async def test_start_warns_when_model_lacks_the_chunk_method(seams, caplog, monk
 class _ChunkSpyModel(_SpyModel):
     """A model that HAS the private per-chunk method, yielding exactly the ceiling."""
 
-    def _generate_audio_stream_short_text(self, **_k):
+    def _decode_sentence(self, _model_state, _sentence):
         yield from range(PH._CHUNK_FRAMES_CEILING)
 
 
@@ -968,7 +980,7 @@ async def test_chunk_tripwire_installed_iff_pinned_and_method_present(
 ):
     """Regression (gauntlet r2 D): the 560-frame / 12.5 Hz ceiling is measured only on
     the pinned model, so an unpinned repo or local path must NOT get the tripwire even
-    when it exposes ``_generate_audio_stream_short_text`` (before the fix it was
+    when it exposes ``_decode_sentence`` (before the fix it was
     wrapped unconditionally). Whole state space: pinned x method present; the guard is
     on only in the (pinned, present) cell and every other cell warns "guard is OFF"."""
     seams.model = _ChunkSpyModel() if has_method else _SpyModel()
@@ -977,15 +989,15 @@ async def test_chunk_tripwire_installed_iff_pinned_and_method_present(
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         backend = await _started(monkeypatch, model=model)
     m = backend._loaded_model
-    fn = getattr(m, "_generate_audio_stream_short_text", None)
+    fn = getattr(m, "_decode_sentence", None)
     wrapped = bool(getattr(fn, "_phonon_tripwire", False))
     assert wrapped is (pinned and has_method)
     if has_method:
         if wrapped:
             with pytest.raises(PH.PhononTruncationError):
-                list(fn(text_to_generate="x"))
+                list(fn({}, "sentence"))
         else:  # unwrapped: the same ceiling-length chunk passes through untouched
-            assert len(list(fn(text_to_generate="x"))) == PH._CHUNK_FRAMES_CEILING
+            assert len(list(fn({}, "sentence"))) == PH._CHUNK_FRAMES_CEILING
     off = [r.getMessage() for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
     assert bool(off) is (not wrapped)
     if not pinned:
@@ -1005,9 +1017,9 @@ async def test_chunk_tripwire_off_for_pinned_repo_without_measured_ceiling(
     seams.model = _ChunkSpyModel()
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         backend = await _started(monkeypatch, model=other)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert not getattr(fn, "_phonon_tripwire", False)
-    assert len(list(fn(text_to_generate="x"))) == PH._CHUNK_FRAMES_CEILING
+    assert len(list(fn({}, "sentence"))) == PH._CHUNK_FRAMES_CEILING
     off = [r.getMessage() for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
     assert off and "no measured chunk-frame ceiling" in off[0]
 
@@ -1022,9 +1034,9 @@ async def test_chunk_tripwire_off_when_default_pin_sha_changes(seams, monkeypatc
     seams.model = _ChunkSpyModel()
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         backend = await _started(monkeypatch)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert not getattr(fn, "_phonon_tripwire", False)
-    assert len(list(fn(text_to_generate="x"))) == PH._CHUNK_FRAMES_CEILING
+    assert len(list(fn({}, "sentence"))) == PH._CHUNK_FRAMES_CEILING
     off = [r.getMessage() for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
     assert off and "no measured chunk-frame ceiling" in off[0]
     assert f"{PH.DEFAULT_PHONON_MODEL}@{new_sha}" in off[0]
@@ -1035,7 +1047,7 @@ class _NFrameChunkModel(_SpyModel):
         super().__init__()
         self.frames = frames
 
-    def _generate_audio_stream_short_text(self, **_k):
+    def _decode_sentence(self, _model_state, _sentence):
         yield from range(self.frames)
 
 
@@ -1049,13 +1061,13 @@ async def test_start_forwards_the_per_revision_ceiling(seams, monkeypatch, frame
     monkeypatch.setitem(PH._CHUNK_FRAMES_CEILINGS, key, 10)
     seams.model = _NFrameChunkModel(frames)
     backend = await _started(monkeypatch)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert getattr(fn, "_phonon_tripwire", False)
     if raises:
         with pytest.raises(PH.PhononTruncationError):
-            list(fn(text_to_generate="x"))
+            list(fn({}, "sentence"))
     else:
-        assert len(list(fn(text_to_generate="x"))) == frames
+        assert len(list(fn({}, "sentence"))) == frames
 
 
 def test_every_measured_ceiling_is_for_its_exact_pinned_revision():
@@ -1264,7 +1276,7 @@ def test_builtin_voices_refuses_duplicate_and_unresolvable_names():
 async def test_small_model_gets_the_chunk_tripwire(seams, monkeypatch, alias):
     seams.model = _ChunkSpyModel()
     backend = await _started(monkeypatch, model=alias)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert getattr(fn, "_phonon_tripwire", False)
 
 
