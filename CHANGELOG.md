@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pin the reference adapter's examples extra to `pipecat-ai==1.19.0`.
+- Pin all seven model extras to `mlx-audio==0.6.13`. Phonon's truncation guard wraps
+  the new per-sentence decoder and closes it on cancellation.
+
 ## [0.10.1] - 2026-12-15
 
 ### Changed

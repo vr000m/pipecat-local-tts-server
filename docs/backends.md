@@ -67,7 +67,7 @@ The base package is the lean client install. From a checkout,
 framework dependency; the adapter itself remains a source file. See
 [Client integration](clients.md#use-the-pipecat-adapter). Model extras are
 Apple-Silicon MLX runtimes; `tone` stays dependency-free for protocol testing.
-Every model extra pins `mlx-audio==0.6.12`. Kokoro also installs `misaki[en]`,
+Every model extra pins `mlx-audio==0.6.13`. Kokoro also installs `misaki[en]`,
 whose G2P stack brings heavier packages such as spaCy, num2words, and Torch;
 Voxtral TTS additionally installs `mistral-common[audio]`. These dependencies
 remain isolated from the lean base by design.
@@ -110,7 +110,7 @@ Operators are responsible for honouring each model's license.
 > `phonon-4.5m`, `phonon-6.8m` and `phonon-13.3m` (see Small models below).
 
 > Capability/latency figures in the per-backend sections below were measured on
-> mlx-audio 0.4.4; the pin is now 0.6.12 (0.6.11 -> 0.6.12 only reworks the `pocket_tts` module Phonon runs on, and was checked with the phonon and pocket_tts smokes). In the A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11)
+> mlx-audio 0.4.4. In the A/B re-runs (0.4.4 -> 0.6.1, 0.6.1 -> 0.6.11)
 > no backend got slower in steady-state TTFB/RTF (`qwen3_tts` 0.55 -> 0.47 RTF, 0.24 -> 0.21 s
 > TTFB; `kokoro` RTF 0.04 -> 0.03) except `dia`, ~1.4x slower RTF on 0.6.11. `voxtral_tts` and `fish_tts` were measured on
 > 0.6.11 only (see the [profiling results](../scripts/profiling/README.md)).
@@ -206,7 +206,7 @@ on only for a pinned model revision with a measured ceiling (the default repo id
 `phonon-q8` / `phonon-q4` aliases and the small `phonon-4.5m` / `phonon-6.8m` / `phonon-13.3m`
 aliases). It starts OFF, with a warning, for an unpinned `--model` (another
 repo id or a local path), for a pinned repo or revision without a measured ceiling, and
-when the installed mlx-audio lacks the chunk method; the ~45 s ceiling was measured only
+when MLX-Audio lacks a supported per-sentence decoder hook; the ~45 s ceiling was measured only
 on the pinned weights, so such a model can still return a clipped sentence as a clean
 completion.
 
@@ -231,8 +231,7 @@ Gradium checkpoints
 ([`gradium/phonon-4.5m-en-9voices`](https://huggingface.co/gradium/phonon-4.5m-en-9voices),
 [`gradium/phonon-6.8m-en`](https://huggingface.co/gradium/phonon-6.8m-en),
 [`gradium/phonon-13.3m-en`](https://huggingface.co/gradium/phonon-13.3m-en)), pinned like the
-31M and fp only. mlx-audio 0.6.12 loads them natively, from the pinned snapshot path, exactly as
-it loads the 31M. Things to know:
+31M and fp only. MLX-Audio loads all three from their pinned snapshot paths:
 
 - **Gated and non-commercial.** All three repos are gated (accept the terms on the model page,
   then `hf auth login` or set `HF_TOKEN` for the account that accepted them; `serve` fails

@@ -22,14 +22,14 @@ and fails on the missing `websockets`).
 
 ```sh
 uv sync --extra client      # lean base (websockets) — client/bot consumer
-uv sync --extra kokoro      # Kokoro backend (Apple Silicon; mlx-audio==0.6.12 + misaki[en])
-uv sync --extra voxtral_tts # Voxtral TTS — streaming:true (mlx-audio==0.6.12 + mistral-common[audio]); CC-BY-NC weights
-uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.12); CC-BY-4.0 weights
-uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.12); Apache-2.0 weights
-uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.12); apache-2.0 card tag
-uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.12); Fish Audio Research License (non-commercial)
-uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.12); Apache-2.0 31M weights (default; `phonon-4.5m`/`6.8m`/`13.3m` are gated)
-uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.18.0)
+uv sync --extra kokoro      # Kokoro backend (Apple Silicon; mlx-audio==0.6.13 + misaki[en])
+uv sync --extra voxtral_tts # Voxtral TTS — streaming:true (mlx-audio==0.6.13 + mistral-common[audio]); CC-BY-NC weights
+uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.13); CC-BY-4.0 weights
+uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.13); Apache-2.0 weights
+uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.13); apache-2.0 card tag
+uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.13); Fish Audio Research License (non-commercial)
+uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.13); Apache-2.0 31M weights (default; `phonon-4.5m`/`6.8m`/`13.3m` are gated)
+uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.19.0)
 ```
 
 ## CLI (`python -m tts_server <subcommand>`)
