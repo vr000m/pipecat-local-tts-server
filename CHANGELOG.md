@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pin the reference adapter's examples extra to `pipecat-ai==1.19.0`.
+
 ## [0.10.1] - 2026-12-15
 
 ### Changed
