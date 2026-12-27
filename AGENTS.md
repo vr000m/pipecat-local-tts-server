@@ -182,6 +182,10 @@ are validated against the advertised lists (fail-closed); `speed` is clamped to
   (the `BackendPrefetch` protocol in `tts_server/backend.py`; optional
   `prefetch_finalize` / `prefetch_check_extra`) naming every HF snapshot its
   `start()` downloads, so `prefetch` and the macOS app stay in sync with `serve`.
+- Phonon uses one backend-owned daemon thread for model warmup and synthesis.
+  Keep its per-utterance PCM bridge, cancellation, Metal-lock release and shutdown
+  behavior when changing the worker. A queued cancelled utterance must never call
+  the model.
 - Supervised-mode policy (`--supervised` JSON lines, exit codes, stdin EOF, the
   hard exit mid-startup) lives in `tts_server/supervise.py`; `server.serve()` only
   takes the abstract `ServeLifecycle` hook and must not import `supervise` or end

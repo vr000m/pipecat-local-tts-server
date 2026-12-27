@@ -31,6 +31,17 @@ Update the two exact pins tracked in [issue #43](https://github.com/vr000m/pipec
 - Extend the existing guard tests to exercise the new hook and retain coverage of missing hooks, exact revision matching, multiple sentences and cancellation.
 - Sync all locked extras and verify cached source snapshots. Require live synthesis passes for each default backend and both new quantized conversions. Probe all accessible small Phonon variants and report any gated weight misses. Verify Phonon's above- and below-ceiling behavior on the new decoder, including the accelerated path where available. Run the Pocket TTS, Qwen3-TTS and Phonon streaming cadence checks.
 
+### Phase 3: Reuse Phonon's synthesis thread
+
+- Run warmup and each utterance on one daemon worker owned by the loaded Phonon
+  backend. Keep the shared bridge's Metal lock, backpressure and generator cleanup.
+- Remove a cancelled request from the worker's pending jobs before it can synthesize.
+  Close the worker during backend shutdown and keep shutdown bounded if native code
+  has yet to yield.
+- Verify reuse, cancellation, reconnect and restart. Repeat the live adapter timing
+  without changing its 100 ms check or Phonon's 300 ms interval. Report the direct
+  MLX-Audio reproducer upstream.
+
 ## Technical Specifications
 
 ### Files to Modify
@@ -61,6 +72,7 @@ The branch contains the two requested upgrades, preserves the Phonon guard, pass
 - [x] Pipecat adapter pin and targeted tests
 - [x] MLX-Audio pin and Phonon regression tests
 - [x] Combined checks and PR prepared
+- [x] Phonon worker reuse and upstream report
 
 ## Issues & Solutions
 
@@ -83,3 +95,15 @@ Warm adapter TTFB was 20–22 ms on 0.6.12 and 80–91 ms on 0.6.13 across three
 paired runs. An earlier 0.6.13 run measured 100.3 ms and missed the 100 ms
 gate. The current 300 ms interval remains in use. An 80 ms interval probe
 improved first-frame timing but produced a 100 ms gap after an 80 ms packet.
+
+### Phonon worker follow-up
+
+Three paired runs on MLX-Audio 0.6.13 measured 74–76 ms warm adapter
+first-audio time with a fresh synthesis thread and 35 ms with the reused
+worker. The adapter's 100 ms check and Phonon's 300 ms interval were used
+in each run. The full suite passed with 847 tests and 5 skips. Live
+cancellation, reconnect, cadence, multi-connection fairness, and supervised
+lifecycle for the default and five other Phonon configurations passed.
+
+The upstream report includes a standalone script that reproduces the cost
+of starting each utterance on a fresh thread. [MLX-Audio #1405](https://github.com/Neywa-Labs/mlx-audio/issues/1405)

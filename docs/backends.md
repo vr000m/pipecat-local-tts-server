@@ -210,6 +210,10 @@ when MLX-Audio lacks a supported per-sentence decoder hook; the ~45 s ceiling wa
 on the pinned weights, so such a model can still return a clipped sentence as a clean
 completion.
 
+**Warm synthesis.** Phonon reuses one synthesis thread from startup warmup
+through subsequent requests. This reduces first-audio latency on MLX-Audio
+0.6.13 while keeping the 300 ms generation interval.
+
 **Quantized weights.** `--model` also accepts three aliases: `phonon` (the pinned
 `gradium/phonon-31m-en`, full precision, same as the default), `phonon-q8` and
 `phonon-q4`. The quantized aliases convert the same pinned snapshot once (about a

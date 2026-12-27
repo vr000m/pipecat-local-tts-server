@@ -69,6 +69,7 @@ from ._extras_util import (
     validate_extras,
 )
 from ._introspect_util import verify_generate_signature
+from ._stream_util import SynthesisWorker
 
 logger = logging.getLogger("tts_server.backends.phonon")
 
@@ -488,8 +489,9 @@ class _PhononStream(BridgedStream):
         voice: str | None,
         extras: dict[str, Any],
         metal_lock: threading.Lock,
+        worker: SynthesisWorker,
     ) -> None:
-        super().__init__(metal_lock=metal_lock, bridge_maxsize=_BRIDGE_MAXSIZE)
+        super().__init__(metal_lock=metal_lock, bridge_maxsize=_BRIDGE_MAXSIZE, worker=worker)
         self._model = model
         self._voice = voice
         self._extras = extras
@@ -614,6 +616,8 @@ class PhononBackend:
             dict.fromkeys(enabled_voices) if enabled_voices is not None else _enabled_from_env()
         )
         self._metal_lock = threading.Lock()
+        self._lifecycle_lock = asyncio.Lock()
+        self._worker: SynthesisWorker | None = None
         self._reset_model_state()
         self._languages: list[str] = list(_STATIC_LANGUAGES)
 
@@ -629,9 +633,21 @@ class PhononBackend:
     # -- startup ----------------------------------------------------------------
 
     async def start(self) -> None:
-        model, rate, voice_paths = await self._start()
-        self._loaded_model, self.sample_rate = model, rate
-        self._voice_paths = voice_paths
+        async with self._lifecycle_lock:
+            if self._worker is not None:
+                return
+            model, rate, voice_paths = await self._start()
+            worker = SynthesisWorker("tts-phonon")
+            try:
+                await asyncio.wrap_future(
+                    worker.submit(lambda: self._warmup(model), threading.Event())
+                )
+            except BaseException:
+                await worker.close()
+                raise
+            self._worker = worker
+            self._loaded_model, self.sample_rate = model, rate
+            self._voice_paths = voice_paths
 
     async def _start(self) -> tuple[Any, int, dict[str, str | None]]:
         """Load the model; returns ``(model, rate, voice paths)`` and writes no backend state."""
@@ -709,7 +725,6 @@ class PhononBackend:
             list(voice_paths),
         )
 
-        await loop.run_in_executor(None, lambda: self._warmup(model))
         return model, int(rate), voice_paths
 
     def _resolve_voices(self, model: Any, small: bool) -> dict[str, str | None]:
@@ -834,7 +849,8 @@ class PhononBackend:
         extras: dict | None = None,
     ) -> TTSStream:
         model = self._loaded_model
-        if model is None:
+        worker = self._worker
+        if model is None or worker is None:
             raise RuntimeError("phonon: open_stream() called before start()")
         # Only advertised names map; anything else (hf:// URL, path, bare/unknown
         # name, a catalog slug that was not enabled) is rejected here as defence in
@@ -851,10 +867,15 @@ class PhononBackend:
             voice=voice_arg,
             extras=effective,
             metal_lock=self._metal_lock,
+            worker=worker,
         )
 
     async def close(self) -> None:
-        self._reset_model_state()
+        async with self._lifecycle_lock:
+            worker, self._worker = self._worker, None
+            self._reset_model_state()
+            if worker is not None:
+                await worker.close()
 
 
 # --- prefetch hooks (``python -m tts_server prefetch --backend phonon``) -----------

@@ -22,11 +22,13 @@ Dual-wire assertions (argparse choice, ``_resolve_model``) are at the bottom
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -175,13 +177,23 @@ class Seams:
 
 
 @pytest.fixture
-def seams(monkeypatch, tmp_path):
+async def seams(monkeypatch, tmp_path):
     monkeypatch.delenv("PIPECAT_TTS_PHONON_VOICES", raising=False)
     s = Seams(tmp_path)
     monkeypatch.setattr(PH, "_snapshot_download", s.snapshot_download)
     monkeypatch.setattr(PH, "_load_model", s.load_model)
     monkeypatch.setattr(PH, "_download_voice", s.download_voice)
-    return s
+    backends = set()
+    start = PH.PhononBackend.start
+
+    async def tracked_start(backend):
+        backends.add(backend)
+        await start(backend)
+
+    monkeypatch.setattr(PH.PhononBackend, "start", tracked_start)
+    yield s
+    for backend in backends:
+        await backend.close()
 
 
 def _sha_in(args, kwargs) -> list[str]:
@@ -194,6 +206,116 @@ async def _started(monkeypatch, *, voices: str | None = None, model: str | None 
     backend = PH.PhononBackend(model=model) if model else PH.PhononBackend()
     await backend.start()
     return backend
+
+
+# --- worker lifetime ---------------------------------------------------------
+
+
+async def _utterance(backend, text):
+    stream = await backend.open_stream()
+    await stream.feed(text)
+    await stream.end()
+    return stream
+
+
+async def _drain(stream):
+    return [event.kind async for event in stream.events()]
+
+
+async def test_phonon_worker_reuses_warmup_thread_until_backend_close(seams, monkeypatch):
+    class Model(_SpyModel):
+        def generate(self, text, **kwargs):
+            seen.append((text, threading.current_thread()))
+            yield [0.25]
+
+    seen = []
+    seams.model = Model()
+    backend = await _started(monkeypatch)
+    assert await _drain(await _utterance(backend, "first")) == ["delta", "completed"]
+    assert await _drain(await _utterance(backend, "second")) == ["delta", "completed"]
+    assert [text for text, _ in seen] == ["Hello there.", "first", "second"]
+    worker = seen[0][1]
+    assert all(thread is worker for _, thread in seen)
+    assert worker.daemon and worker.is_alive()
+
+    await backend.close()
+    assert not worker.is_alive()
+    await backend.start()
+    assert await _drain(await _utterance(backend, "restarted")) == ["delta", "completed"]
+    new_worker = seen[-1][1]
+    assert new_worker is seen[-2][1] and new_worker is not worker
+
+
+async def test_cancelled_pending_phonon_request_never_reaches_the_model(seams, monkeypatch):
+    entered = threading.Event()
+    unblock = threading.Event()
+    seen = []
+
+    class Model(_SpyModel):
+        def generate(self, text, **kwargs):
+            seen.append(text)
+            if text == "active":
+                entered.set()
+                assert unblock.wait(timeout=5)
+            yield [0.25]
+
+    seams.model = Model()
+    backend = await _started(monkeypatch)
+    active = await _utterance(backend, "active")
+    queued = await _utterance(backend, "queued")
+    active_task = asyncio.create_task(_drain(active))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        queued_task = asyncio.create_task(_drain(queued))
+        await asyncio.sleep(0)
+        await queued.cancel()
+        await asyncio.wait_for(queued.wait_closed(), timeout=1)
+        assert await asyncio.wait_for(queued_task, timeout=1) == []
+        assert not active_task.done()
+    finally:
+        unblock.set()
+        await asyncio.wait_for(active_task, timeout=2)
+    assert await _drain(await _utterance(backend, "follow-up")) == ["delta", "completed"]
+    assert seen == ["Hello there.", "active", "follow-up"]
+
+
+async def test_close_cancels_phonon_work_without_waiting_for_a_native_yield(seams, monkeypatch):
+    entered = threading.Event()
+    unblock = threading.Event()
+    finished = threading.Event()
+    seen = []
+
+    class Model(_SpyModel):
+        def generate(self, text, **kwargs):
+            seen.append(text)
+            if text == "active":
+                try:
+                    entered.set()
+                    assert unblock.wait(timeout=5)
+                    yield [0.25]
+                finally:
+                    finished.set()
+            else:
+                yield [0.25]
+
+    seams.model = Model()
+    backend = await _started(monkeypatch)
+    active = await _utterance(backend, "active")
+    pending = await _utterance(backend, "pending")
+    active_task = asyncio.create_task(_drain(active))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        pending_task = asyncio.create_task(_drain(pending))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(backend.close(), timeout=2)
+        assert not finished.is_set()
+        assert await asyncio.wait_for(pending_task, timeout=1) == []
+        await asyncio.wait_for(pending.wait_closed(), timeout=1)
+    finally:
+        unblock.set()
+        assert await asyncio.wait_for(active_task, timeout=2) == []
+    await asyncio.wait_for(active.wait_closed(), timeout=1)
+    assert finished.is_set() and seen == ["Hello there.", "active"]
 
 
 # --- catalog integrity (phonon_voices) ----------------------------------------

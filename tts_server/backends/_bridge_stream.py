@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
+from concurrent.futures import Future
 from typing import Any
 
 from ..backend import AudioEvent
-from ._stream_util import stream_generate
+from ._stream_util import SynthesisWorker, stream_generate
 
 
 class BridgedStream:
@@ -59,16 +60,24 @@ class BridgedStream:
     ``_worker_done``, and ``_worker_started`` directly.
     """
 
-    def __init__(self, *, metal_lock: threading.Lock, bridge_maxsize: int) -> None:
+    def __init__(
+        self,
+        *,
+        metal_lock: threading.Lock,
+        bridge_maxsize: int,
+        worker: SynthesisWorker | None = None,
+    ) -> None:
+        self._worker = worker
+        self._submission: Future[None] | None = None
         self._metal_lock = metal_lock
         self._bridge_maxsize = bridge_maxsize
         self._text = ""
         self._cancel = threading.Event()
         self._external_cancel = False
-        # Set by the bridge worker as its final act (generator closed under the
+        # Set by the bridge at the end of each drain (generator closed under the
         # lock, then lock released + EOF enqueued). ``wait_closed()`` awaits it
         # so the server can hold a
-        # commit's scheduler slot until the worker has truly exited and the
+        # commit's scheduler slot until the drain has finished and the
         # Metal lock is free — segments can be long, so this is load-bearing
         # for the cancel/Metal-lock semantics (dia.py's original rationale).
         self._worker_done = threading.Event()
@@ -86,11 +95,13 @@ class BridgedStream:
     async def cancel(self) -> None:
         self._external_cancel = True
         self._cancel.set()
+        if self._submission is not None:
+            self._submission.cancel()
 
     async def wait_closed(self, timeout: float | None = None) -> None:
         """Block (up to ``timeout`` seconds) until the synthesis worker has
         closed the generator (under the lock, so its cleanup has finished),
-        released the Metal lock and exited. Segments can be long, so a
+        and released the Metal lock. Segments can be long, so a
         cancelled commit's ``generate()`` runs to its yield boundary before
         the lock frees; the server awaits this before freeing the slot so
         admission / ``queue_depth`` does not advertise free capacity while
@@ -105,8 +116,16 @@ class BridgedStream:
     def _gen_factory(self) -> Iterator[Any]:
         raise NotImplementedError
 
+    def _submit(self, job: Callable[[], None]) -> Future[None]:
+        assert self._worker is not None
+        self._submission = self._worker.submit(job, self._cancel)
+        return self._submission
+
+    def _stopped(self) -> bool:
+        return self._external_cancel or (self._worker is not None and self._worker.closed)
+
     async def events(self) -> AsyncGenerator[AudioEvent, None]:
-        if self._external_cancel:
+        if self._stopped():
             return
         loop = asyncio.get_running_loop()
         self._worker_started = True
@@ -117,11 +136,12 @@ class BridgedStream:
             cancel=self._cancel,
             maxsize=self._bridge_maxsize,
             worker_done=self._worker_done,
+            submit=self._submit if self._worker is not None else None,
         ):
-            if self._external_cancel:
+            if self._stopped():
                 return
             yield AudioEvent(kind="delta", pcm=pcm)
-        if self._external_cancel:
+        if self._stopped():
             return
         # EOF from generator exhaustion (NOT ``.is_final_chunk``).
         yield AudioEvent(kind="completed", pcm=b"")
