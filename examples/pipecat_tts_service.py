@@ -251,7 +251,7 @@ class LocalTTSService(TTSService):
         has already resolved a provisional rate.
         """
         # FRAGILE: pipecat's ``TTSService.sample_rate`` is a READ-ONLY property
-        # (verified against the pinned pipecat-ai==1.18.0 in the examples extra);
+        # (verified against the pinned pipecat-ai==1.19.0 in the examples extra);
         # there is no public post-handshake setter, so we override the private
         # backing field it reads. Pipecat could rename/relocate it without a semver
         # bump — and a silent rename is the dangerous failure: our write would land

@@ -1,4 +1,4 @@
-"""Phonon TTS backend (Gradium ``phonon-31m-en`` via mlx-audio 0.6.12's ``pocket_tts``).
+"""Phonon TTS backend (Gradium ``phonon-31m-en`` via mlx-audio's ``pocket_tts``).
 
 Phonon has no mlx-audio module of its own: its checkpoint (``flow_lm`` + ``mimi``
 keys, no ``model_type``) routes to ``mlx_audio.tts.models.pocket_tts``. Like Pocket
@@ -30,8 +30,8 @@ The reported ``model`` stays the alias string the operator passed.
 Small checkpoints: ``--model phonon-6.8m`` / ``phonon-13.3m`` (``gradium/phonon-6.8m-en`` /
 ``phonon-13.3m-en``; gated, CC-BY-NC-4.0, fp only, ``default`` voice only) and
 ``phonon-4.5m`` (``gradium/phonon-4.5m-en-9voices``; gated, CC-BY-NC-4.0, fp only, nine named
-voices from the model's own lookup table). mlx-audio 0.6.12 loads all three natively, pinned
-and loaded from the snapshot path exactly like the 31M.
+voices from the model's own lookup table). All three load natively from pinned
+snapshot paths, like the 31M.
 
 Voices: ``default`` (the model's shipped voice; ``voice`` kwarg omitted) plus the
 operator-enabled catalog voices (``PIPECAT_TTS_PHONON_VOICES``, comma-separated
@@ -54,6 +54,7 @@ import re
 import shutil
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,7 @@ from ._extras_util import (
     validate_extras,
 )
 from ._introspect_util import verify_generate_signature
+from ._stream_util import SynthesisWorker
 
 logger = logging.getLogger("tts_server.backends.phonon")
 
@@ -357,7 +359,7 @@ def _local_model_path(model_id: str) -> str:
     return os.path.expanduser(model_id)
 
 
-# Characters mlx-audio 0.6.12's weight discovery (``glob.glob(str(model_path / "*.safetensors"))``,
+# Characters mlx-audio's weight discovery (``glob.glob(str(model_path / "*.safetensors"))``,
 # mlx_audio/utils.py) would read as a pattern instead of as part of the directory name. Only a
 # model dir is globbed; a voice file path is opened as given.
 _GLOB_CHARS = "[]*?"
@@ -447,9 +449,11 @@ def _cap_chunk_frames(chunk_fn, ceiling: int, make_error):
 
     def wrapped(*args, **kwargs):
         frames = 0
-        for frame in chunk_fn(*args, **kwargs):
-            frames += 1
-            yield frame
+        # The accelerated decoder drains pending work when its iterator closes.
+        with closing(chunk_fn(*args, **kwargs)) as decoder:
+            for frame in decoder:
+                frames += 1
+                yield frame
         if frames >= ceiling:
             raise make_error(frames)
 
@@ -458,18 +462,18 @@ def _cap_chunk_frames(chunk_fn, ceiling: int, make_error):
 
 
 def _install_chunk_tripwire(model: Any, ceiling: int) -> bool:
-    """Wrap ``model._generate_audio_stream_short_text`` (mlx-audio 0.6.12, pinned; the
-    only place a sentence chunk's boundary is visible) with the frame cap. Idempotent.
-    Returns False when the method is absent (an mlx-audio change), so the caller can say
-    the guard is off."""
-    fn = getattr(model, "_generate_audio_stream_short_text", None)
-    if fn is None:
-        return False
-    if not getattr(fn, "_phonon_tripwire", False):
-        model._generate_audio_stream_short_text = _cap_chunk_frames(
-            fn, ceiling, _make_truncation_error
-        )
-    return True
+    """Wrap the decoder that yields individual codec frames for one sentence.
+
+    MLX-Audio 0.6.13 routes both accelerated and fallback decoding through
+    ``_decode_sentence``. The earlier decoder used ``_generate_audio_stream_short_text``.
+    """
+    for name in ("_decode_sentence", "_generate_audio_stream_short_text"):
+        decode = getattr(model, name, None)
+        if decode is not None:
+            if not getattr(decode, "_phonon_tripwire", False):
+                setattr(model, name, _cap_chunk_frames(decode, ceiling, _make_truncation_error))
+            return True
+    return False
 
 
 class _PhononStream(BridgedStream):
@@ -485,8 +489,9 @@ class _PhononStream(BridgedStream):
         voice: str | None,
         extras: dict[str, Any],
         metal_lock: threading.Lock,
+        worker: SynthesisWorker,
     ) -> None:
-        super().__init__(metal_lock=metal_lock, bridge_maxsize=_BRIDGE_MAXSIZE)
+        super().__init__(metal_lock=metal_lock, bridge_maxsize=_BRIDGE_MAXSIZE, worker=worker)
         self._model = model
         self._voice = voice
         self._extras = extras
@@ -611,6 +616,8 @@ class PhononBackend:
             dict.fromkeys(enabled_voices) if enabled_voices is not None else _enabled_from_env()
         )
         self._metal_lock = threading.Lock()
+        self._lifecycle_lock = asyncio.Lock()
+        self._worker: SynthesisWorker | None = None
         self._reset_model_state()
         self._languages: list[str] = list(_STATIC_LANGUAGES)
 
@@ -626,9 +633,21 @@ class PhononBackend:
     # -- startup ----------------------------------------------------------------
 
     async def start(self) -> None:
-        model, rate, voice_paths = await self._start()
-        self._loaded_model, self.sample_rate = model, rate
-        self._voice_paths = voice_paths
+        async with self._lifecycle_lock:
+            if self._worker is not None:
+                return
+            model, rate, voice_paths = await self._start()
+            worker = SynthesisWorker("tts-phonon")
+            try:
+                await asyncio.wrap_future(
+                    worker.submit(lambda: self._warmup(model), threading.Event())
+                )
+            except BaseException:
+                await worker.close()
+                raise
+            self._worker = worker
+            self._loaded_model, self.sample_rate = model, rate
+            self._voice_paths = voice_paths
 
     async def _start(self) -> tuple[Any, int, dict[str, str | None]]:
         """Load the model; returns ``(model, rate, voice paths)`` and writes no backend state."""
@@ -693,7 +712,7 @@ class PhononBackend:
             )
         elif not _install_chunk_tripwire(model, ceiling):
             logger.warning(
-                "phonon: model has no _generate_audio_stream_short_text (mlx-audio changed?); "
+                "phonon: model has no supported per-sentence decoder hook; "
                 "the ~45 s sentence-chunk truncation guard is OFF"
             )
 
@@ -706,7 +725,6 @@ class PhononBackend:
             list(voice_paths),
         )
 
-        await loop.run_in_executor(None, lambda: self._warmup(model))
         return model, int(rate), voice_paths
 
     def _resolve_voices(self, model: Any, small: bool) -> dict[str, str | None]:
@@ -831,7 +849,8 @@ class PhononBackend:
         extras: dict | None = None,
     ) -> TTSStream:
         model = self._loaded_model
-        if model is None:
+        worker = self._worker
+        if model is None or worker is None:
             raise RuntimeError("phonon: open_stream() called before start()")
         # Only advertised names map; anything else (hf:// URL, path, bare/unknown
         # name, a catalog slug that was not enabled) is rejected here as defence in
@@ -848,10 +867,15 @@ class PhononBackend:
             voice=voice_arg,
             extras=effective,
             metal_lock=self._metal_lock,
+            worker=worker,
         )
 
     async def close(self) -> None:
-        self._reset_model_state()
+        async with self._lifecycle_lock:
+            worker, self._worker = self._worker, None
+            self._reset_model_state()
+            if worker is not None:
+                await worker.close()
 
 
 # --- prefetch hooks (``python -m tts_server prefetch --backend phonon``) -----------

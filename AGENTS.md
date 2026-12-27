@@ -22,14 +22,14 @@ and fails on the missing `websockets`).
 
 ```sh
 uv sync --extra client      # lean base (websockets) — client/bot consumer
-uv sync --extra kokoro      # Kokoro backend (Apple Silicon; mlx-audio==0.6.12 + misaki[en])
-uv sync --extra voxtral_tts # Voxtral TTS — streaming:true (mlx-audio==0.6.12 + mistral-common[audio]); CC-BY-NC weights
-uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.12); CC-BY-4.0 weights
-uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.12); Apache-2.0 weights
-uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.12); apache-2.0 card tag
-uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.12); Fish Audio Research License (non-commercial)
-uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.12); Apache-2.0 31M weights (default; `phonon-4.5m`/`6.8m`/`13.3m` are gated)
-uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.18.0)
+uv sync --extra kokoro      # Kokoro backend (Apple Silicon; mlx-audio==0.6.13 + misaki[en])
+uv sync --extra voxtral_tts # Voxtral TTS — streaming:true (mlx-audio==0.6.13 + mistral-common[audio]); CC-BY-NC weights
+uv sync --extra pocket_tts  # Pocket TTS — streaming:true (mlx-audio==0.6.13); CC-BY-4.0 weights
+uv sync --extra dia         # dia DIALOGUE — streaming:false, voice_count:0 (mlx-audio==0.6.13); Apache-2.0 weights
+uv sync --extra qwen3_tts   # Qwen3-TTS — streaming:true, 9 speakers (mlx-audio==0.6.13); apache-2.0 card tag
+uv sync --extra fish_tts    # Fish Audio S2 Pro — streaming:false, voice_count:0 (mlx-audio==0.6.13); Fish Audio Research License (non-commercial)
+uv sync --extra phonon      # Phonon — streaming:true, English, `default` + operator-enabled voices (mlx-audio==0.6.13); Apache-2.0 31M weights (default; `phonon-4.5m`/`6.8m`/`13.3m` are gated)
+uv sync --extra examples    # reference Pipecat adapter (pins pipecat-ai==1.19.0)
 ```
 
 ## CLI (`python -m tts_server <subcommand>`)
@@ -182,6 +182,10 @@ are validated against the advertised lists (fail-closed); `speed` is clamped to
   (the `BackendPrefetch` protocol in `tts_server/backend.py`; optional
   `prefetch_finalize` / `prefetch_check_extra`) naming every HF snapshot its
   `start()` downloads, so `prefetch` and the macOS app stay in sync with `serve`.
+- Phonon uses one backend-owned daemon thread for model warmup and synthesis.
+  Keep its per-utterance PCM bridge, cancellation, Metal-lock release and shutdown
+  behavior when changing the worker. A queued cancelled utterance must never call
+  the model.
 - Supervised-mode policy (`--supervised` JSON lines, exit codes, stdin EOF, the
   hard exit mid-startup) lives in `tts_server/supervise.py`; `server.serve()` only
   takes the abstract `ServeLifecycle` hook and must not import `supervise` or end

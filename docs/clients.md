@@ -171,7 +171,7 @@ cd pipecat-local-tts-server
 uv sync --extra examples
 ```
 
-The examples extra pins `pipecat-ai==1.18.0`. Run your bot from this checkout so
+The examples extra pins `pipecat-ai==1.19.0`. Run your bot from this checkout so
 `examples.pipecat_tts_service` is importable, or copy the adapter into your bot
 project and adjust the import. If this environment also runs Kokoro, sync both
 extras: `uv sync --extra examples --extra kokoro`.

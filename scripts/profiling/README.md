@@ -34,8 +34,8 @@ Hooks mlx-audio internals (`kokoro.Model.__call__`,
 `istftnet.Decoder.__call__`) to attribute generate() wall time to the **acoustic
 model** (ALBERT + ProsodyPredictor + TextEncoder) vs the **istftnet vocoder**.
 Tells us whether the ~12x is a fixable inefficiency or the model's floor.
-Written against mlx-audio 0.4.4 internals (the project pin is now 0.6.11; not
-re-verified there); hooks no-op with a warning if symbols move.
+Written against MLX-Audio 0.4.4 internals. Recheck the hooks when using a newer
+version. The script warns and skips hooks whose symbols have moved.
 
 ```sh
 uv run --extra kokoro python scripts/profiling/kokoro_generate_split.py --voice af_heart

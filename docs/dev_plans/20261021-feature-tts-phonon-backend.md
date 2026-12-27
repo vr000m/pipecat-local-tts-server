@@ -497,6 +497,11 @@ call, raising `PhononTruncationError` at >=560 frames (a natural 44.8-45.1 s sen
 tests: 250-word run-on fails with no `completed`; 120 words completes. Not built: a server-side splitter
 (only worth it if real clients send unpunctuated text).
 
+**Update 2026-12-26:** MLX-Audio 0.6.13 replaced the per-sentence generator named
+above. The guard now wraps `_decode_sentence`, which yields individual codec
+frames in both decoder paths, and closes the decoder on cancellation.
+See the [runtime pin update](20261226-chore-tts-runtime-pins.md).
+
 **`/code-review xhigh --fix` (2026-10-22):** fixed: a voice path containing `@` is skipped at start
 (mlx-audio would decode it as audio and fail at synthesis); `default` in `PIPECAT_TTS_PHONON_VOICES` no
 longer logs a bogus "unknown voice" warning; `run_reconnect.sh` syncs and pins `--no-sync` for phonon

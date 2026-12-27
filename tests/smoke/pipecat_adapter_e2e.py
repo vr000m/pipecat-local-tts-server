@@ -36,7 +36,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineTask
+from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from examples.pipecat_tts_service import LocalTTSService
@@ -101,7 +101,10 @@ async def _run(sock: str, timeout: float) -> int:
 async def _run_pipeline(tts: FrameProcessor, timeout: float) -> int:
     errors: list[str] = []
     sink = _Sink(errors)
-    task = PipelineTask(Pipeline([_ErrorTap(errors), tts, sink]))
+    # The 24 kHz server rate must override the pipeline's initial 16 kHz rate.
+    task = PipelineTask(
+        Pipeline([_ErrorTap(errors), tts, sink]), params=PipelineParams(audio_out_sample_rate=16000)
+    )
     runner = PipelineRunner(handle_sigint=False)
     runner_task = asyncio.create_task(runner.run(task))
     try:

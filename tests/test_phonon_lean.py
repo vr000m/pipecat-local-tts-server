@@ -22,11 +22,13 @@ Dual-wire assertions (argparse choice, ``_resolve_model``) are at the bottom
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -175,13 +177,23 @@ class Seams:
 
 
 @pytest.fixture
-def seams(monkeypatch, tmp_path):
+async def seams(monkeypatch, tmp_path):
     monkeypatch.delenv("PIPECAT_TTS_PHONON_VOICES", raising=False)
     s = Seams(tmp_path)
     monkeypatch.setattr(PH, "_snapshot_download", s.snapshot_download)
     monkeypatch.setattr(PH, "_load_model", s.load_model)
     monkeypatch.setattr(PH, "_download_voice", s.download_voice)
-    return s
+    backends = set()
+    start = PH.PhononBackend.start
+
+    async def tracked_start(backend):
+        backends.add(backend)
+        await start(backend)
+
+    monkeypatch.setattr(PH.PhononBackend, "start", tracked_start)
+    yield s
+    for backend in backends:
+        await backend.close()
 
 
 def _sha_in(args, kwargs) -> list[str]:
@@ -194,6 +206,116 @@ async def _started(monkeypatch, *, voices: str | None = None, model: str | None 
     backend = PH.PhononBackend(model=model) if model else PH.PhononBackend()
     await backend.start()
     return backend
+
+
+# --- worker lifetime ---------------------------------------------------------
+
+
+async def _utterance(backend, text):
+    stream = await backend.open_stream()
+    await stream.feed(text)
+    await stream.end()
+    return stream
+
+
+async def _drain(stream):
+    return [event.kind async for event in stream.events()]
+
+
+async def test_phonon_worker_reuses_warmup_thread_until_backend_close(seams, monkeypatch):
+    class Model(_SpyModel):
+        def generate(self, text, **kwargs):
+            seen.append((text, threading.current_thread()))
+            yield [0.25]
+
+    seen = []
+    seams.model = Model()
+    backend = await _started(monkeypatch)
+    assert await _drain(await _utterance(backend, "first")) == ["delta", "completed"]
+    assert await _drain(await _utterance(backend, "second")) == ["delta", "completed"]
+    assert [text for text, _ in seen] == ["Hello there.", "first", "second"]
+    worker = seen[0][1]
+    assert all(thread is worker for _, thread in seen)
+    assert worker.daemon and worker.is_alive()
+
+    await backend.close()
+    assert not worker.is_alive()
+    await backend.start()
+    assert await _drain(await _utterance(backend, "restarted")) == ["delta", "completed"]
+    new_worker = seen[-1][1]
+    assert new_worker is seen[-2][1] and new_worker is not worker
+
+
+async def test_cancelled_pending_phonon_request_never_reaches_the_model(seams, monkeypatch):
+    entered = threading.Event()
+    unblock = threading.Event()
+    seen = []
+
+    class Model(_SpyModel):
+        def generate(self, text, **kwargs):
+            seen.append(text)
+            if text == "active":
+                entered.set()
+                assert unblock.wait(timeout=5)
+            yield [0.25]
+
+    seams.model = Model()
+    backend = await _started(monkeypatch)
+    active = await _utterance(backend, "active")
+    queued = await _utterance(backend, "queued")
+    active_task = asyncio.create_task(_drain(active))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        queued_task = asyncio.create_task(_drain(queued))
+        await asyncio.sleep(0)
+        await queued.cancel()
+        await asyncio.wait_for(queued.wait_closed(), timeout=1)
+        assert await asyncio.wait_for(queued_task, timeout=1) == []
+        assert not active_task.done()
+    finally:
+        unblock.set()
+        await asyncio.wait_for(active_task, timeout=2)
+    assert await _drain(await _utterance(backend, "follow-up")) == ["delta", "completed"]
+    assert seen == ["Hello there.", "active", "follow-up"]
+
+
+async def test_close_cancels_phonon_work_without_waiting_for_a_native_yield(seams, monkeypatch):
+    entered = threading.Event()
+    unblock = threading.Event()
+    finished = threading.Event()
+    seen = []
+
+    class Model(_SpyModel):
+        def generate(self, text, **kwargs):
+            seen.append(text)
+            if text == "active":
+                try:
+                    entered.set()
+                    assert unblock.wait(timeout=5)
+                    yield [0.25]
+                finally:
+                    finished.set()
+            else:
+                yield [0.25]
+
+    seams.model = Model()
+    backend = await _started(monkeypatch)
+    active = await _utterance(backend, "active")
+    pending = await _utterance(backend, "pending")
+    active_task = asyncio.create_task(_drain(active))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        pending_task = asyncio.create_task(_drain(pending))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(backend.close(), timeout=2)
+        assert not finished.is_set()
+        assert await asyncio.wait_for(pending_task, timeout=1) == []
+        await asyncio.wait_for(pending.wait_closed(), timeout=1)
+    finally:
+        unblock.set()
+        assert await asyncio.wait_for(active_task, timeout=2) == []
+    await asyncio.wait_for(active.wait_closed(), timeout=1)
+    assert finished.is_set() and seen == ["Hello there.", "active"]
 
 
 # --- catalog integrity (phonon_voices) ----------------------------------------
@@ -912,27 +1034,39 @@ def test_tripwire_counts_per_chunk_not_across_chunks():
         assert len(list(w())) == 6
 
 
-def test_tripwire_early_close_never_raises():
-    gen = PH._cap_chunk_frames(_chunk_fn(100), 10, PH._make_truncation_error)()
-    assert next(gen) == 0
-    gen.close()  # barge-in: no exception, though the chunk would have hit the cap
+def test_tripwire_early_close_also_closes_the_decoder():
+    closed = False
+
+    def decode():
+        nonlocal closed
+        try:
+            yield from range(100)
+        finally:
+            closed = True
+
+    decoder = decode()  # Keep a reference so its lifetime cannot hide a missed close.
+    gen = PH._cap_chunk_frames(lambda: decoder, 10, PH._make_truncation_error)()
+    try:
+        assert next(gen) == 0
+        gen.close()  # Barge-in does not raise the truncation error.
+        assert closed
+    finally:
+        decoder.close()
 
 
-def test_install_wraps_once_and_reports_missing_method():
-    class M:
-        calls = 0
+@pytest.mark.parametrize("method", ["_generate_audio_stream_short_text", "_decode_sentence"])
+def test_install_wraps_once_and_reports_missing_method(method):
+    class Model:
+        pass
 
-        def _generate_audio_stream_short_text(self, **_k):
-            M.calls += 1
-            yield from range(PH._CHUNK_FRAMES_CEILING)
-
-    m = M()
-    assert PH._install_chunk_tripwire(m, PH._CHUNK_FRAMES_CEILING) is True
-    wrapped = m._generate_audio_stream_short_text
-    assert PH._install_chunk_tripwire(m, PH._CHUNK_FRAMES_CEILING) is True
-    assert m._generate_audio_stream_short_text is wrapped  # idempotent, not double-wrapped
+    model = Model()
+    setattr(model, method, _chunk_fn(PH._CHUNK_FRAMES_CEILING))
+    assert PH._install_chunk_tripwire(model, PH._CHUNK_FRAMES_CEILING) is True
+    wrapped = getattr(model, method)
+    assert PH._install_chunk_tripwire(model, PH._CHUNK_FRAMES_CEILING) is True
+    assert getattr(model, method) is wrapped
     with pytest.raises(PH.PhononTruncationError):
-        list(m._generate_audio_stream_short_text(text_to_generate="x"))
+        list(wrapped())
     assert PH._install_chunk_tripwire(object(), PH._CHUNK_FRAMES_CEILING) is False
 
 
@@ -945,7 +1079,7 @@ async def test_start_warns_when_model_lacks_the_chunk_method(seams, caplog, monk
 class _ChunkSpyModel(_SpyModel):
     """A model that HAS the private per-chunk method, yielding exactly the ceiling."""
 
-    def _generate_audio_stream_short_text(self, **_k):
+    def _decode_sentence(self, _model_state, _sentence):
         yield from range(PH._CHUNK_FRAMES_CEILING)
 
 
@@ -968,7 +1102,7 @@ async def test_chunk_tripwire_installed_iff_pinned_and_method_present(
 ):
     """Regression (gauntlet r2 D): the 560-frame / 12.5 Hz ceiling is measured only on
     the pinned model, so an unpinned repo or local path must NOT get the tripwire even
-    when it exposes ``_generate_audio_stream_short_text`` (before the fix it was
+    when it exposes ``_decode_sentence`` (before the fix it was
     wrapped unconditionally). Whole state space: pinned x method present; the guard is
     on only in the (pinned, present) cell and every other cell warns "guard is OFF"."""
     seams.model = _ChunkSpyModel() if has_method else _SpyModel()
@@ -977,15 +1111,15 @@ async def test_chunk_tripwire_installed_iff_pinned_and_method_present(
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         backend = await _started(monkeypatch, model=model)
     m = backend._loaded_model
-    fn = getattr(m, "_generate_audio_stream_short_text", None)
+    fn = getattr(m, "_decode_sentence", None)
     wrapped = bool(getattr(fn, "_phonon_tripwire", False))
     assert wrapped is (pinned and has_method)
     if has_method:
         if wrapped:
             with pytest.raises(PH.PhononTruncationError):
-                list(fn(text_to_generate="x"))
+                list(fn({}, "sentence"))
         else:  # unwrapped: the same ceiling-length chunk passes through untouched
-            assert len(list(fn(text_to_generate="x"))) == PH._CHUNK_FRAMES_CEILING
+            assert len(list(fn({}, "sentence"))) == PH._CHUNK_FRAMES_CEILING
     off = [r.getMessage() for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
     assert bool(off) is (not wrapped)
     if not pinned:
@@ -1005,9 +1139,9 @@ async def test_chunk_tripwire_off_for_pinned_repo_without_measured_ceiling(
     seams.model = _ChunkSpyModel()
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         backend = await _started(monkeypatch, model=other)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert not getattr(fn, "_phonon_tripwire", False)
-    assert len(list(fn(text_to_generate="x"))) == PH._CHUNK_FRAMES_CEILING
+    assert len(list(fn({}, "sentence"))) == PH._CHUNK_FRAMES_CEILING
     off = [r.getMessage() for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
     assert off and "no measured chunk-frame ceiling" in off[0]
 
@@ -1022,9 +1156,9 @@ async def test_chunk_tripwire_off_when_default_pin_sha_changes(seams, monkeypatc
     seams.model = _ChunkSpyModel()
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         backend = await _started(monkeypatch)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert not getattr(fn, "_phonon_tripwire", False)
-    assert len(list(fn(text_to_generate="x"))) == PH._CHUNK_FRAMES_CEILING
+    assert len(list(fn({}, "sentence"))) == PH._CHUNK_FRAMES_CEILING
     off = [r.getMessage() for r in caplog.records if "truncation guard is OFF" in r.getMessage()]
     assert off and "no measured chunk-frame ceiling" in off[0]
     assert f"{PH.DEFAULT_PHONON_MODEL}@{new_sha}" in off[0]
@@ -1035,7 +1169,7 @@ class _NFrameChunkModel(_SpyModel):
         super().__init__()
         self.frames = frames
 
-    def _generate_audio_stream_short_text(self, **_k):
+    def _decode_sentence(self, _model_state, _sentence):
         yield from range(self.frames)
 
 
@@ -1049,13 +1183,13 @@ async def test_start_forwards_the_per_revision_ceiling(seams, monkeypatch, frame
     monkeypatch.setitem(PH._CHUNK_FRAMES_CEILINGS, key, 10)
     seams.model = _NFrameChunkModel(frames)
     backend = await _started(monkeypatch)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert getattr(fn, "_phonon_tripwire", False)
     if raises:
         with pytest.raises(PH.PhononTruncationError):
-            list(fn(text_to_generate="x"))
+            list(fn({}, "sentence"))
     else:
-        assert len(list(fn(text_to_generate="x"))) == frames
+        assert len(list(fn({}, "sentence"))) == frames
 
 
 def test_every_measured_ceiling_is_for_its_exact_pinned_revision():
@@ -1264,7 +1398,7 @@ def test_builtin_voices_refuses_duplicate_and_unresolvable_names():
 async def test_small_model_gets_the_chunk_tripwire(seams, monkeypatch, alias):
     seams.model = _ChunkSpyModel()
     backend = await _started(monkeypatch, model=alias)
-    fn = backend._loaded_model._generate_audio_stream_short_text
+    fn = backend._loaded_model._decode_sentence
     assert getattr(fn, "_phonon_tripwire", False)
 
 

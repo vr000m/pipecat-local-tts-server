@@ -9,7 +9,7 @@ whereas TTS streams need a per-chunk queue so audio reaches the client as each
 
 Invariants (R3 / Streaming-bridge spec / Architecture & Call Flow):
 
-- A daemon thread acquires ``metal_lock`` (process-wide; Metal is not
+- A daemon thread, dedicated to one utterance or reused by its backend, acquires ``metal_lock`` (process-wide; Metal is not
   concurrency-safe) and holds it for the WHOLE generator-drain — the commit is
   the unit of GPU-lock holding.
 - Each yielded result's ``.audio`` (float32 mono) is clipped+mapped to int16-LE
@@ -39,6 +39,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import Future
 from typing import Any
 
 from .._audio import float_to_pcm16
@@ -134,6 +135,79 @@ def _close_generator(gen: Any) -> None:
         logger.exception("tts_server: closing the synthesis generator failed")
 
 
+class SynthesisWorker:
+    """Backend-owned daemon thread for work that benefits from a warm MLX thread."""
+
+    def __init__(self, name: str) -> None:
+        self._ready = threading.Condition()
+        self._pending: dict[Future[None], tuple[Callable[[], None], threading.Event]] = {}
+        self._active_cancel: threading.Event | None = None
+        self._closed = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed.is_set()
+
+    def submit(self, job: Callable[[], None], cancel: threading.Event) -> Future[None]:
+        future: Future[None] = Future()
+        future.add_done_callback(self._forget_cancelled)
+        with self._ready:
+            if self.closed:
+                raise RuntimeError("synthesis worker is closed")
+            self._pending[future] = (job, cancel)
+            self._ready.notify()
+        return future
+
+    def _forget_cancelled(self, future: Future[None]) -> None:
+        if future.cancelled():
+            # Release the queued closure immediately, even if the active
+            # generator is still blocked in native code.
+            with self._ready:
+                self._pending.pop(future, None)
+
+    def _run(self) -> None:
+        while self._run_next():
+            pass
+
+    def _run_next(self) -> bool:
+        with self._ready:
+            self._ready.wait_for(lambda: self.closed or self._pending)
+            if self.closed:
+                return False
+            future = next(iter(self._pending))
+            job, self._active_cancel = self._pending.pop(future)
+
+        try:
+            if future.set_running_or_notify_cancel():
+                try:
+                    job()
+                except BaseException as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(None)
+        finally:
+            with self._ready:
+                self._active_cancel = None
+        return True
+
+    async def close(self) -> None:
+        with self._ready:
+            self._closed.set()
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            pending = tuple(self._pending)
+            self._pending.clear()
+            self._ready.notify()
+        for future in pending:
+            future.cancel()
+        # One bridge cancellation poll is enough for an idle worker or a
+        # blocked queue put. A native call that has yet to yield can finish
+        # on the daemon thread without blocking server shutdown indefinitely.
+        await asyncio.to_thread(self._thread.join, _PUT_TIMEOUT_SECONDS)
+
+
 async def stream_generate(
     gen_factory: Callable[[], Iterator[Any]],
     *,
@@ -142,9 +216,11 @@ async def stream_generate(
     cancel: threading.Event,
     maxsize: int,
     worker_done: threading.Event | None = None,
+    submit: Callable[[Callable[[], None]], Future[None]] | None = None,
 ) -> AsyncIterator[bytes]:
     """Drive a blocking ``model.generate()`` generator on a daemon thread and
-    yield int16-LE PCM chunks with producer-side backpressure.
+    yield int16-LE PCM chunks with producer-side backpressure. An optional
+    ``submit`` dispatches the drain to a backend-owned worker.
 
     ``gen_factory`` builds the (blocking) generator on the worker thread so the
     Metal lock is held for the whole drain. Iteration ends when the worker
@@ -154,7 +230,7 @@ async def stream_generate(
     ``worker_done`` (if supplied) is **set as the worker's final act**, after the
     generator has been closed (under the lock), the Metal lock has been released
     and EOF enqueued. It lets a caller wait for the
-    worker to fully exit — and thus the process-wide lock to be free — even on the
+    drain to finish — and thus the model's lock to be free — even on the
     cancel path where the consumer stops reading early (the async generator is
     abandoned and its ``finally`` may not run until GC). ``worker_done`` set
     therefore guarantees the lock is released.
@@ -203,6 +279,17 @@ async def stream_generate(
                 # Event loop is gone (consumer torn down). Stop the worker.
                 return False
         return False
+
+    def _notify_eof() -> None:
+        try:
+            loop.call_soon_threadsafe(_put_eof, queue)
+        except RuntimeError:
+            # The loop may already be closed.
+            pass
+
+    def _mark_done() -> None:
+        if worker_done is not None:
+            worker_done.set()
 
     def _worker() -> None:
         # Acquire the process-wide Metal lock for the WHOLE drain. Independent
@@ -269,24 +356,34 @@ async def stream_generate(
             #    teardown can never block on a queue that nobody is draining.
             try:
                 if cancel.is_set() or not _put_blocking(_EOF):
-                    try:
-                        loop.call_soon_threadsafe(_put_eof, queue)
-                    except RuntimeError:
-                        # Loop already closed (consumer fully torn down) — there
-                        # is nothing left to signal.
-                        pass
+                    _notify_eof()
             except Exception:
                 logger.exception("tts_server: EOF enqueue failed during worker teardown")
             finally:
-                # The worker's last act: signal full exit. The Metal lock is
-                # already released above, so an observer that sees this set can
-                # rely on the lock being free (the slot is genuinely idle).
-                if worker_done is not None:
-                    worker_done.set()
+                # The drain's last act, after releasing the lock.
+                _mark_done()
 
-    thread = threading.Thread(target=_worker, name="tts-synth", daemon=True)
-    thread.start()
+    def _submitted_done(future: Future[None]) -> None:
+        if not future.cancelled():
+            error = future.exception()
+            if error is None:
+                return  # The drain already sent EOF and signalled completion.
+            error_box["error"] = error
+        _notify_eof()
+        _mark_done()
+
+    submission = None
     try:
+        try:
+            if submit is None:
+                thread = threading.Thread(target=_worker, name="tts-synth", daemon=True)
+                thread.start()
+            else:
+                submission = submit(_worker)
+                submission.add_done_callback(_submitted_done)
+        except BaseException:
+            _mark_done()
+            raise
         while True:
             item = await queue.get()
             if item is _EOF:
@@ -296,5 +393,7 @@ async def stream_generate(
         # Ensure the worker can break out and release the lock if the consumer
         # stops early (cancel / exception upstream).
         cancel.set()
+        if submission is not None:
+            submission.cancel()
     if "error" in error_box:
         raise error_box["error"]
